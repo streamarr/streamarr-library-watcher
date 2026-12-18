@@ -107,15 +107,21 @@ impl Fixture {
         for sentinel in ["first-sentinel", "second-sentinel"] {
             let sentinel = folder.join(sentinel);
             File::create(&sentinel).expect("a sentinel file");
-            loop {
-                let change = self.next_change().await;
-                if change.path == sentinel {
-                    break;
-                }
-                changes.push(change);
-            }
+            changes.extend(self.changes_before(&sentinel).await);
         }
         changes
+    }
+
+    /// Returns every change reported before the change for `path`, without that change.
+    async fn changes_before(&mut self, path: &Path) -> Vec<FileChange> {
+        let mut changes = Vec::new();
+        loop {
+            let change = self.next_change().await;
+            if change.path == path {
+                return changes;
+            }
+            changes.push(change);
+        }
     }
 
     /// Waits until the changes for writes in `folder` before its library was added have settled.
