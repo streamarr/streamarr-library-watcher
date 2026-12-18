@@ -49,7 +49,8 @@ impl Settings {
         let Some(nats_url) = value
             .as_deref()
             .and_then(|url| url.parse::<ServerAddr>().ok())
-            .filter(|address| !address.host().is_empty())
+            // The library watcher's NATS client has no WebSocket support.
+            .filter(|address| !address.host().is_empty() && !address.is_websocket())
         else {
             return Err(SettingsError {
                 variable: NATS_URL,
@@ -184,7 +185,14 @@ mod tests {
 
     #[test]
     fn should_reject_nats_url_when_the_value_is_not_a_nats_url() {
-        for value in ["http://nats:4222", "nats://nats:port", "nats://:4222", ""] {
+        for value in [
+            "http://nats:4222",
+            "nats://nats:port",
+            "nats://:4222",
+            "",
+            "ws://nats:4222",
+            "wss://nats:4222",
+        ] {
             let error = settings_from(&[(NATS_URL, value)]).unwrap_err();
 
             assert!(
