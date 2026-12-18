@@ -725,3 +725,50 @@ mod shutdown {
         watcher.shut_down().await;
     }
 }
+
+mod image {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    use testcontainers::core::{AccessMode, Mount, NetworkAttachment};
+
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "needs the image that LIBRARY_WATCHER_IMAGE names, such as streamarr-library-watcher:local"]
+    async fn should_report_a_new_file_at_the_server_path_when_the_image_watches_a_read_only_mount()
+    {
+        let image = std::env::var("LIBRARY_WATCHER_IMAGE").expect("LIBRARY_WATCHER_IMAGE");
+        let (name, tag) = image.rsplit_once(':').expect("an image with a tag");
+        let network = format!("library-watcher-{}", Uuid::new_v4());
+        let mut server = ServerInstances::start_with(
+            nats_server().with_network(NetworkAttachment::new(&network).with_alias("nats")),
+        )
+        .await;
+        let media = Folders::new();
+        // The image runs as a user that does not own the folder.
+        fs::set_permissions(&media.root, Permissions::from_mode(0o755)).expect("a readable folder");
+        media.folder("movies");
+        let library_id = server.list(Path::new("/media/movies"));
+        let _watcher = GenericImage::new(name, tag)
+            .with_network(&network)
+            .with_env_var("NATS_URL", "nats://nats:4222")
+            .with_env_var("LIBRARY_WATCHER_STABILIZATION_PERIOD", "1")
+            .with_mount(
+                Mount::bind_mount(media.root.to_string_lossy(), "/media")
+                    .with_access_mode(AccessMode::ReadOnly),
+            )
+            .start()
+            .await
+            .expect("a running library watcher");
+
+        server.answer_next_request().await;
+        server.await_answer_applied().await;
+        File::create(media.root.join("movies/Movie (2024).mkv")).expect("an empty file");
+
+        assert_eq!(
+            server.next_report().await,
+            changed(library_id, Path::new("/media/movies/Movie (2024).mkv"))
+        );
+    }
+}
