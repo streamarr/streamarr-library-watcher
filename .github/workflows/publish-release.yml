@@ -1,0 +1,109 @@
+name: Release Publisher
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub release tag to retry (vX.Y.Z)
+        required: true
+        type: string
+  release:
+    types:
+      - released
+
+permissions: {}
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  # The shared validate-release workflow reads a Maven version, so this job makes its checks
+  # against the version in Cargo.toml.
+  validate_release:
+    name: Validate release version and revision
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      revision: ${{ steps.release.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Validate the checked-out release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: .github/scripts/validate-release.sh
+
+  build_release_images:
+    name: Build and verify ${{ matrix.architecture }} image
+    needs: validate_release
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-26.04
+          - architecture: arm64
+            runner: ubuntu-26.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      ARCHITECTURE: ${{ matrix.architecture }}
+      LIBRARY_WATCHER_IMAGE: streamarr-library-watcher:release-${{ matrix.architecture }}
+      SOURCE_REVISION: ${{ needs.validate_release.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate_release.outputs.revision }}
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      # The shared publish-image workflow accepts an index of exactly linux/amd64 and linux/arm64,
+      # so the native image carries no attestation manifests.
+      - name: Build the image
+        run: >-
+          docker build --provenance=false --sbom=false
+          --build-arg REVISION="$SOURCE_REVISION" --tag "$LIBRARY_WATCHER_IMAGE" .
+      - name: Run the image test
+        run: cargo test --locked --test nats -- --ignored
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Publish the verified native image
+        run: .github/scripts/push-native-image.sh "$LIBRARY_WATCHER_IMAGE" "$ARCHITECTURE" "$SOURCE_REVISION"
+      - name: Preserve the native image digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: library-watcher-release-${{ matrix.architecture }}-${{ needs.validate_release.outputs.revision }}
+          path: ${{ matrix.architecture }}-image.json
+          if-no-files-found: error
+
+  publish_release:
+    name: Publish multi-architecture release image
+    needs: [validate_release, build_release_images]
+    permissions:
+      contents: read
+    uses: streamarr/streamarr-workflows/.github/workflows/publish-image.yml@0773f7db3c57053b3c50dd92d633ed49b837e29e # main
+    with:
+      image-repository: streamarr/streamarr-library-watcher
+      source-revision: ${{ needs.validate_release.outputs.revision }}
+      version: ${{ needs.validate_release.outputs.version }}
+      artifact-pattern: library-watcher-release-*-${{ needs.validate_release.outputs.revision }}
+      publication-kind: release
+    secrets:
+      dockerhub-username: ${{ secrets.DOCKERHUB_USERNAME }}
+      dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}

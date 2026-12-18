@@ -10,6 +10,7 @@
   toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
   docker run --rm -u "$(id -u):$(id -g)" --group-add 0 -v /var/run/docker.sock:/var/run/docker.sock -e TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN="$toolchain" -v "$PWD":/src:ro -w /src "rust:$toolchain" cargo test
   ```
+- `docker build -t streamarr-library-watcher:local .` builds the container image. `LIBRARY_WATCHER_IMAGE=streamarr-library-watcher:local cargo test --test nats -- --ignored` runs the image test against that image. CI builds the image for amd64 and arm64 and runs the image test before it publishes the image.
 - `cargo llvm-cov --lcov --output-path lcov.info` measures test coverage. Install the tools once with `cargo install cargo-llvm-cov --locked` and `rustup component add llvm-tools`. The CI job `Sonar` sends the report to SonarCloud and fails when the quality gate fails.
 - [Java watcher test mapping](docs/java-watcher-test-mapping.md) maps each test of the Java code that watched library folders to a Rust test, a server test or no counterpart. Keep the mapping current when a mapped Rust test changes its name.
 
