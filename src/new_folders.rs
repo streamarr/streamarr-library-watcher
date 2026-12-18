@@ -170,8 +170,11 @@ fn new_folders_in(event: &Event) -> Vec<PathBuf> {
 
 /// Returns `event` without the folders that the event leaves in place, or `None` when no path
 /// remains.
+///
+/// A rescan notice passes unchanged, because the reporter warns about it. On macOS the notice can
+/// name a folder that remains.
 fn without_folders_that_remain(event: Event) -> Option<Event> {
-    if event.paths.is_empty() {
+    if event.paths.is_empty() || event.need_rescan() {
         return Some(event);
     }
     let paths: Vec<PathBuf> = event
@@ -250,4 +253,35 @@ pub(crate) fn recording_removals_in<T>(removals: &Removals, build: impl FnOnce()
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use notify_debouncer_mini::notify::event::Flag;
+
+    use super::*;
+
+    #[test]
+    fn should_pass_on_a_rescan_notice_when_the_notice_names_a_folder() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let (events, passed_on) = mpsc::channel();
+        let (new_folders, _appeared_folders) = mpsc::channel();
+        let (alive, _dropped) = mpsc::channel();
+        let mut callback = Callback {
+            event_handler: Arc::new(Mutex::new(events)),
+            new_folders,
+            removals: Removals::default(),
+            _alive: alive,
+        };
+        let notice = Event::new(EventKind::Other)
+            .set_flag(Flag::Rescan)
+            .add_path(folder.path().to_owned());
+
+        callback.handle_event(Ok(notice.clone()));
+
+        assert_eq!(
+            passed_on.try_recv().ok().and_then(notify::Result::ok),
+            Some(notice)
+        );
+    }
 }
