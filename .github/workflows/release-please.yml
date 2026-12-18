@@ -1,0 +1,20 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-please-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: streamarr/streamarr-workflows/.github/workflows/release-please.yml@0773f7db3c57053b3c50dd92d633ed49b837e29e # main
+    secrets:
+      app-client-id: ${{ secrets.ORG_STREAMARR_RELEASE_CLIENT_ID }}
+      app-private-key: ${{ secrets.ORG_STREAMARR_RELEASE_PRIVATE_KEY }}
