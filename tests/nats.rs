@@ -21,7 +21,7 @@ use streamarr_library_watcher::Settings;
 use tempfile::TempDir;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use testcontainers::{ContainerAsync, ContainerRequest, GenericImage, ImageExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
@@ -48,6 +48,13 @@ const LIBRARY_LIST: &str = "streamarr.library.list";
 const LIBRARY_EVENTS: &str = "streamarr.library.events";
 const LIBRARY_FILES: &str = "streamarr.library.files.>";
 
+fn nats_server() -> ContainerRequest<GenericImage> {
+    GenericImage::new(NATS_IMAGE, NATS_TAG)
+        .with_exposed_port(NATS_PORT.tcp())
+        .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
+        .with_cmd(["--jetstream"])
+}
+
 /// Stands in for the server instances: a NATS server with JetStream, the answers to the library
 /// watcher's requests for the library list, and the work queue that holds the reported changes.
 ///
@@ -64,19 +71,21 @@ struct ServerInstances {
 
 impl ServerInstances {
     async fn start() -> Self {
-        let mut server = Self::start_without_work_queue().await;
+        Self::start_with(nats_server()).await
+    }
+
+    async fn start_without_work_queue() -> Self {
+        Self::start_nats(nats_server()).await
+    }
+
+    async fn start_with(nats: ContainerRequest<GenericImage>) -> Self {
+        let mut server = Self::start_nats(nats).await;
         server.create_work_queue().await;
         server
     }
 
-    async fn start_without_work_queue() -> Self {
-        let nats = GenericImage::new(NATS_IMAGE, NATS_TAG)
-            .with_exposed_port(NATS_PORT.tcp())
-            .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
-            .with_cmd(["--jetstream"])
-            .start()
-            .await
-            .expect("a running NATS server");
+    async fn start_nats(nats: ContainerRequest<GenericImage>) -> Self {
+        let nats = nats.start().await.expect("a running NATS server");
         let host = nats.get_host().await.expect("the NATS host").to_string();
         let port = nats
             .get_host_port_ipv4(NATS_PORT)
