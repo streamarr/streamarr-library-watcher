@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use notify_debouncer_mini::notify::{self, RecursiveMode};
+use notify_debouncer_mini::notify::{self, EventKindMask, RecursiveMode};
 use notify_debouncer_mini::{
     Config, DebounceEventHandler, DebounceEventResult, DebouncedEventBatch, DebouncedEventKind,
     Debouncer, new_debouncer_opt,
@@ -62,7 +62,14 @@ impl LibraryWatcher {
             folders: Arc::clone(&folders),
             changes,
         };
-        let config = Config::default().with_timeout(settings.stabilization_period);
+        // Access events would turn every read of a file into a change. A soft link is reported
+        // as its own path, and the server decides what the link means.
+        let notify_config = notify::Config::default()
+            .with_event_kinds(EventKindMask::CORE)
+            .with_follow_symlinks(false);
+        let config = Config::default()
+            .with_timeout(settings.stabilization_period)
+            .with_notify_config(notify_config);
         let debouncer = new_debouncer_opt(config, reporter)?;
 
         Ok((Self { debouncer, folders }, receiver))
@@ -162,7 +169,7 @@ fn library_of(folders: &HashMap<Uuid, PathBuf>, path: &Path) -> Option<Uuid> {
 
 /// Returns no change for an existing folder.
 fn change_of(path: &Path) -> Option<Change> {
-    match std::fs::metadata(path) {
+    match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => None,
         Err(error) if error.kind() == ErrorKind::NotFound => Some(Change::Deleted),
         // A path that may still exist is reported as changed, so the server reads it and decides.

@@ -92,13 +92,17 @@ fn new_folders_in(event: &Event) -> Vec<PathBuf> {
     event
         .paths
         .iter()
-        .filter(|path| path.is_dir())
+        .filter(|path| {
+            path.symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+        })
         .cloned()
         .collect()
 }
 
 fn files_in(folder: &Path) -> impl Iterator<Item = PathBuf> {
     WalkDir::new(folder)
+        .follow_root_links(false)
         .min_depth(1)
         .into_iter()
         .filter_map(Result::ok)

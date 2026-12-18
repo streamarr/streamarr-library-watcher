@@ -99,6 +99,13 @@ impl Fixture {
         changes
     }
 
+    /// Waits until the changes for writes in `folder` before its library was added have settled.
+    ///
+    /// macOS can report writes made just before a watch started. Linux reports none.
+    async fn settle_earlier_writes(&mut self, folder: &Path) {
+        self.changes_until_settled(folder).await;
+    }
+
     /// Returns every change reported until each of `paths` is reported and two sentinel files in
     /// `folder` settle, without the sentinels' own changes.
     ///
@@ -350,6 +357,20 @@ mod file_changes {
     }
 
     #[tokio::test]
+    async fn should_report_nothing_when_a_file_is_read() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let path = movies.join("Movie (2024).mkv");
+        append(&path);
+        fixture.add_library(&movies);
+        fixture.settle_earlier_writes(&movies).await;
+
+        fs::read(&path).expect("a read file");
+
+        assert_eq!(fixture.changes_until_settled(&movies).await, []);
+    }
+
+    #[tokio::test]
     async fn should_report_a_file_as_changed_when_the_file_is_recreated_before_it_stops_changing() {
         let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
         let movies = fixture.folder("movies");
@@ -458,8 +479,7 @@ mod folders {
         append(&movie.join("Movie (2024).en.srt"));
         let archive = fixture.folder("archive");
         let library_id = fixture.add_library(&movies);
-        // macOS can report writes made just before the watch started. Linux reports none.
-        fixture.changes_until_settled(&movies).await;
+        fixture.settle_earlier_writes(&movies).await;
 
         fs::rename(&movie, archive.join("Movie (2024)"))
             .expect("a folder moved out of the library");
@@ -467,6 +487,89 @@ mod folders {
         assert_eq!(
             fixture.changes_until_settled(&movies).await,
             [deleted(library_id, &movie)]
+        );
+    }
+}
+
+mod soft_links {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    struct Import {
+        movies: PathBuf,
+        library_id: Uuid,
+        real: PathBuf,
+        marker: PathBuf,
+        alias: PathBuf,
+    }
+
+    /// Watches `movies` with a `Real` folder and moves in an `Album` folder that holds a marker and
+    /// a soft link to `Real`.
+    async fn import_an_album_with_a_soft_link(fixture: &mut Fixture) -> Import {
+        let movies = fixture.folder("movies");
+        let real = fixture.folder("movies/Real");
+        append(&real.join("existing.mkv"));
+        let library_id = fixture.add_library(&movies);
+        fixture.settle_earlier_writes(&movies).await;
+        let download = fixture.folder("downloads/Album");
+        append(&download.join("marker.nfo"));
+        symlink(&real, download.join("Alias")).expect("a soft link");
+        let album = movies.join("Album");
+
+        fs::rename(&download, &album).expect("a folder moved into the library");
+
+        Import {
+            movies,
+            library_id,
+            real,
+            marker: album.join("marker.nfo"),
+            alias: album.join("Alias"),
+        }
+    }
+
+    #[tokio::test]
+    async fn should_report_a_soft_link_itself_when_a_folder_with_a_soft_link_moves_into_a_library()
+    {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let import = import_an_album_with_a_soft_link(&mut fixture).await;
+        let paths = [import.alias.clone(), import.marker.clone()];
+
+        let mut changes = fixture.changes_until_reported(&import.movies, &paths).await;
+
+        changes.sort_by(|left, right| left.path.cmp(&right.path));
+        assert_eq!(changes, paths.map(|path| changed(import.library_id, &path)));
+    }
+
+    #[tokio::test]
+    async fn should_report_a_file_under_its_real_path_when_a_soft_link_leads_to_its_folder() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let import = import_an_album_with_a_soft_link(&mut fixture).await;
+        fixture
+            .changes_until_reported(&import.movies, &[import.marker])
+            .await;
+        let path = import.real.join("true.mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.changes_until_settled(&import.movies).await,
+            [changed(import.library_id, &path)]
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_broken_soft_link_as_changed_when_the_link_appears() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let library_id = fixture.add_library(&movies);
+        let link = movies.join("Broken");
+
+        symlink(fixture.root.join("missing"), &link).expect("a broken soft link");
+
+        assert_eq!(
+            fixture.next_change_for(&link).await,
+            changed(library_id, &link)
         );
     }
 }
