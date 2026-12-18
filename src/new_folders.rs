@@ -141,12 +141,17 @@ fn report_files<F: EventHandler>(
         let _ = lock(&running).watched_paths();
         drop(running);
 
-        for file in files_in(&folder) {
+        // A walk stops before any entry, folders included, so empty folders cannot hold up
+        // shutdown.
+        for entry in entries_in(&folder) {
             if watcher.strong_count() == 0 {
                 return;
             }
+            let Some(file) = entry.ok().filter(|entry| !entry.file_type().is_dir()) else {
+                continue;
+            };
             lock(event_handler).handle_event(Ok(
-                Event::new(EventKind::Create(CreateKind::File)).add_path(file)
+                Event::new(EventKind::Create(CreateKind::File)).add_path(file.into_path())
             ));
         }
     }
@@ -210,14 +215,11 @@ fn is_folder(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.is_dir())
 }
 
-fn files_in(folder: &Path) -> impl Iterator<Item = PathBuf> {
+fn entries_in(folder: &Path) -> walkdir::IntoIter {
     WalkDir::new(folder)
         .follow_root_links(false)
         .min_depth(1)
         .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| !entry.file_type().is_dir())
-        .map(walkdir::DirEntry::into_path)
 }
 
 /// The paths at which an event removed or moved away an entry, each kept until the path settles.
