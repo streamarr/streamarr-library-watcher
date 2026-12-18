@@ -20,9 +20,6 @@ use walkdir::WalkDir;
 ///
 /// The watcher also records each path at which an event removes or moves away an entry, before
 /// the debouncer receives the event.
-///
-/// The debouncer receives a folder path only when an event removes or moves away the entry at
-/// that path, or when the watcher cannot tell that the path is a folder.
 pub(crate) struct NewFolderWatcher {
     /// `None` only while the watcher drops.
     watcher: Option<Arc<Mutex<RecommendedWatcher>>>,
@@ -103,22 +100,15 @@ struct Callback<F> {
 
 impl<F: EventHandler> EventHandler for Callback<F> {
     fn handle_event(&mut self, result: notify::Result<Event>) {
-        let result = match result {
-            Ok(event) => {
-                for folder in new_folders_in(&event) {
-                    // The receiver only closes when the library watcher shuts down.
-                    let _ = self.new_folders.send(folder);
-                }
-                for path in removed_paths(&event) {
-                    self.removals.record(path);
-                }
-                match without_folders_that_remain(event) {
-                    Some(event) => Ok(event),
-                    None => return,
-                }
+        if let Ok(event) = &result {
+            for folder in new_folders_in(event) {
+                // The receiver only closes when the library watcher shuts down.
+                let _ = self.new_folders.send(folder);
             }
-            Err(error) => Err(error),
-        };
+            for path in removed_paths(event) {
+                self.removals.record(path);
+            }
+        }
         lock(&self.event_handler).handle_event(result);
     }
 }
@@ -164,22 +154,6 @@ fn new_folders_in(event: &Event) -> Vec<PathBuf> {
         .filter(|path| is_folder(path))
         .cloned()
         .collect()
-}
-
-/// Returns `event` without the folders that the event leaves in place, or `None` when no path
-/// remains.
-fn without_folders_that_remain(event: Event) -> Option<Event> {
-    if event.paths.is_empty() {
-        return Some(event);
-    }
-    let paths: Vec<PathBuf> = event
-        .paths
-        .iter()
-        .enumerate()
-        .filter(|(index, path)| removes(&event.kind, *index) || !is_folder(path))
-        .map(|(_, path)| path.clone())
-        .collect();
-    (!paths.is_empty()).then_some(Event { paths, ..event })
 }
 
 fn removed_paths(event: &Event) -> impl Iterator<Item = &PathBuf> {
