@@ -1,4 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
 
 use notify_debouncer_mini::notify::event::{CreateKind, ModifyKind};
 use notify_debouncer_mini::notify::{
@@ -12,33 +15,41 @@ use walkdir::WalkDir;
 /// notify reports a folder that appears as one path and reports nothing for the files that the
 /// folder already holds, as after a move into a library. The debouncer then waits for each file
 /// as for any other change.
-pub(crate) struct NewFolderWatcher(RecommendedWatcher);
+pub(crate) struct NewFolderWatcher(Arc<Mutex<RecommendedWatcher>>);
 
 impl Watcher for NewFolderWatcher {
-    fn new<F: EventHandler>(mut event_handler: F, config: Config) -> notify::Result<Self> {
+    fn new<F: EventHandler>(event_handler: F, config: Config) -> notify::Result<Self> {
+        let event_handler = Arc::new(Mutex::new(event_handler));
+        let (new_folders, appeared_folders) = mpsc::channel();
         let watcher = RecommendedWatcher::new(
-            move |result: notify::Result<Event>| {
-                let files = result
-                    .as_ref()
-                    .map_or_else(|_| Vec::new(), files_in_new_folders);
-                event_handler.handle_event(result);
-                for file in files {
-                    event_handler.handle_event(Ok(
-                        Event::new(EventKind::Create(CreateKind::File)).add_path(file)
-                    ));
+            {
+                let event_handler = Arc::clone(&event_handler);
+                move |result: notify::Result<Event>| {
+                    if let Ok(event) = &result {
+                        for folder in new_folders_in(event) {
+                            // The receiver only closes when the library watcher shuts down.
+                            let _ = new_folders.send(folder);
+                        }
+                    }
+                    lock(&event_handler).handle_event(result);
                 }
             },
             config,
         )?;
+        let watcher = Arc::new(Mutex::new(watcher));
+        let walked_watcher = Arc::downgrade(&watcher);
+        thread::Builder::new()
+            .name("library watcher folder walk".to_owned())
+            .spawn(move || report_files(&appeared_folders, &walked_watcher, &event_handler))?;
         Ok(Self(watcher))
     }
 
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
-        self.0.watch(path, recursive_mode)
+        lock(&self.0).watch(path, recursive_mode)
     }
 
     fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
-        self.0.unwatch(path)
+        lock(&self.0).unwatch(path)
     }
 
     fn kind() -> WatcherKind {
@@ -46,7 +57,31 @@ impl Watcher for NewFolderWatcher {
     }
 }
 
-fn files_in_new_folders(event: &Event) -> Vec<PathBuf> {
+fn report_files<F: EventHandler>(
+    appeared_folders: &Receiver<PathBuf>,
+    watcher: &Weak<Mutex<RecommendedWatcher>>,
+    event_handler: &Mutex<F>,
+) {
+    for folder in appeared_folders {
+        let Some(watcher) = watcher.upgrade() else {
+            return;
+        };
+        // notify's inotify loop watches a new folder only after it delivers the folder's event,
+        // so a walk before then misses a file that appears in between. The same loop answers
+        // `watched_paths` only after it watches the new folder. FSEvents needs no such wait,
+        // because FSEvents watches every folder under a library from the start.
+        let _ = lock(&watcher).watched_paths();
+        drop(watcher);
+
+        for file in files_in(&folder) {
+            lock(event_handler).handle_event(Ok(
+                Event::new(EventKind::Create(CreateKind::File)).add_path(file)
+            ));
+        }
+    }
+}
+
+fn new_folders_in(event: &Event) -> Vec<PathBuf> {
     if !matches!(
         event.kind,
         EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
@@ -58,9 +93,19 @@ fn files_in_new_folders(event: &Event) -> Vec<PathBuf> {
         .paths
         .iter()
         .filter(|path| path.is_dir())
-        .flat_map(|folder| WalkDir::new(folder).min_depth(1))
+        .cloned()
+        .collect()
+}
+
+fn files_in(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    WalkDir::new(folder)
+        .min_depth(1)
+        .into_iter()
         .filter_map(Result::ok)
         .filter(|entry| !entry.file_type().is_dir())
         .map(walkdir::DirEntry::into_path)
-        .collect()
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

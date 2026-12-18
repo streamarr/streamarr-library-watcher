@@ -98,6 +98,27 @@ impl Fixture {
         }
         changes
     }
+
+    /// Returns every change reported until each of `paths` is reported and two sentinel files in
+    /// `folder` settle, without the sentinels' own changes.
+    ///
+    /// The library watcher walks a new folder on its own thread, so the files of a new folder can
+    /// reach the debouncer after the first sentinel.
+    async fn changes_until_reported(
+        &mut self,
+        folder: &Path,
+        paths: &[PathBuf],
+    ) -> Vec<FileChange> {
+        let mut changes: Vec<FileChange> = Vec::new();
+        while !paths
+            .iter()
+            .all(|path| changes.iter().any(|change| change.path == *path))
+        {
+            changes.push(self.next_change().await);
+        }
+        changes.extend(self.changes_until_settled(folder).await);
+        changes
+    }
 }
 
 fn changed(library_id: Uuid, path: &Path) -> FileChange {
@@ -375,20 +396,26 @@ mod folders {
     #[tokio::test]
     async fn should_report_the_files_of_a_new_folder_and_not_the_folder_when_the_folder_appears() {
         let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
-        let movies = fixture.folder("movies");
-        let library_id = fixture.add_library(&movies);
-        let movie = fixture.folder("movies/Movie (2024)");
-        let video = movie.join("Movie (2024).mkv");
-        let subtitle = movie.join("Movie (2024).en.srt");
+        let shows = fixture.folder("shows");
+        fixture.folder("shows/Show (2024)");
+        let library_id = fixture.add_library(&shows);
+        let season = fixture.folder("shows/Show (2024)/Season 01");
+        let episodes: Vec<PathBuf> = (1..=10)
+            .map(|episode| season.join(format!("Show (2024) - S01E{episode:02}.mkv")))
+            .collect();
 
-        append(&video);
-        append(&subtitle);
+        for episode in &episodes {
+            append(episode);
+        }
 
-        let mut changes = fixture.changes_until_settled(&movies).await;
+        let mut changes = fixture.changes_until_reported(&shows, &episodes).await;
         changes.sort_by(|left, right| left.path.cmp(&right.path));
         assert_eq!(
             changes,
-            [changed(library_id, &subtitle), changed(library_id, &video)]
+            episodes
+                .iter()
+                .map(|episode| changed(library_id, episode))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -401,18 +428,16 @@ mod folders {
         append(&download.join("Movie (2024).mkv"));
         append(&download.join("Movie (2024).en.srt"));
         let movie = movies.join("Movie (2024)");
+        let files = [
+            movie.join("Movie (2024).en.srt"),
+            movie.join("Movie (2024).mkv"),
+        ];
 
         fs::rename(&download, &movie).expect("a folder moved into the library");
 
-        let mut changes = fixture.changes_until_settled(&movies).await;
+        let mut changes = fixture.changes_until_reported(&movies, &files).await;
         changes.sort_by(|left, right| left.path.cmp(&right.path));
-        assert_eq!(
-            changes,
-            [
-                changed(library_id, &movie.join("Movie (2024).en.srt")),
-                changed(library_id, &movie.join("Movie (2024).mkv")),
-            ]
-        );
+        assert_eq!(changes, files.map(|file| changed(library_id, &file)));
     }
 
     #[tokio::test]
