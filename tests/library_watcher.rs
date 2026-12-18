@@ -64,21 +64,6 @@ impl Fixture {
         id
     }
 
-    /// Returns once notify has handed the library watcher every event that the kernel queued
-    /// before this call.
-    ///
-    /// notify reads file events and answers requests on one thread, in passes. Each request waits
-    /// for its answer, so the requests after the first wait for a later pass than the pass that
-    /// read the earlier events.
-    #[cfg(target_os = "linux")]
-    fn let_notify_deliver_queued_events(&mut self) {
-        let folder = self.folder("unrelated");
-        for _ in 0..2 {
-            let id = self.add_library(&folder);
-            self.watcher.remove_library(id).expect("a removed library");
-        }
-    }
-
     async fn next_change(&mut self) -> FileChange {
         timeout(HANG_GUARD, self.changes.recv())
             .await
@@ -167,6 +152,13 @@ fn deleted(library_id: Uuid, path: &Path) -> FileChange {
         path: path.to_owned(),
         change: Change::Deleted,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn touch(folder: &File) {
+    folder
+        .set_modified(SystemTime::now())
+        .expect("a touched folder");
 }
 
 fn append(path: &Path) {
@@ -538,9 +530,7 @@ mod folders {
         fixture.settle_earlier_writes(&movies).await;
 
         fs::set_permissions(&movie, fs::Permissions::from_mode(0o700)).expect("a changed mode");
-        File::open(&movie)
-            .and_then(|folder| folder.set_modified(SystemTime::now()))
-            .expect("a touched folder");
+        touch(&File::open(&movie).expect("an open folder"));
 
         assert_eq!(fixture.changes_until_settled(&movies).await, []);
     }
@@ -559,17 +549,29 @@ mod folders {
         fixture.add_library(&shows);
         fixture.settle_earlier_writes(&shows).await;
         let open_season = File::open(&season).expect("an open folder");
+        let delivered = shows.join("delivered");
 
         fs::set_permissions(&show, fs::Permissions::from_mode(0o600))
             .expect("a folder that cannot be searched");
-        open_season
-            .set_modified(SystemTime::now())
-            .expect("a touched folder");
-        fixture.let_notify_deliver_queued_events();
+        touch(&open_season);
+        // notify delivers the events of one inotify stream in order, so the report of a file
+        // written after the touch shows that the watcher saw the touch. The folder keeps changing
+        // until then and settles only after access returns.
+        File::create(&delivered).expect("a file written after the touch");
+        let touching = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(WRITE_INTERVAL).await;
+                touch(&open_season);
+            }
+        });
+        let mut changes = fixture.changes_before(&delivered).await;
+        touching.abort();
+        let _ = touching.await;
         fs::set_permissions(&show, fs::Permissions::from_mode(0o755))
             .expect("a folder that can be searched again");
+        changes.extend(fixture.changes_until_settled(&shows).await);
 
-        assert_eq!(fixture.changes_until_settled(&shows).await, []);
+        assert_eq!(changes, []);
     }
 
     #[tokio::test]
