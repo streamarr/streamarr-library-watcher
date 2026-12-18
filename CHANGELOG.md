@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/streamarr/streamarr-library-watcher/compare/v0.1.0...v0.1.1) (2026-12-18)
+
+
+### Changes
+
+* open release pull requests that Release Please can release ([#11](https://github.com/streamarr/streamarr-library-watcher/issues/11)) ([d6b358c](https://github.com/streamarr/streamarr-library-watcher/commit/d6b358c2949084248ceb8de4f4892ae31f79a550))
+* publish a preview image when a pull request gets /deploy-preview ([#13](https://github.com/streamarr/streamarr-library-watcher/issues/13)) ([090f342](https://github.com/streamarr/streamarr-library-watcher/commit/090f342f687cefc34d652cdbf79079e391bbbaee))
+
 ## 0.1.0 (2026-12-18)
 
 
