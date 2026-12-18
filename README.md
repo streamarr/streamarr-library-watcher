@@ -16,6 +16,8 @@ The library watcher needs the library folders mounted read-only at the paths tha
 
 Each push to `main` publishes the image `streamarr/streamarr-library-watcher:sha-<revision>` on Docker Hub. Each published release publishes `streamarr/streamarr-library-watcher:<version>`, and moves `latest` when the release is the newest. Each image holds `linux/amd64` and `linux/arm64`.
 
+A `/deploy-preview` comment from someone with write access publishes the head of an open pull request from a branch of this repository as `streamarr/streamarr-library-watcher:pr-<number>`, for `linux/amd64` only. Closing the pull request deletes that tag.
+
 The image runs as user and group `65532`, never as root. That user needs to read every library folder. Mount the media library read-only at the path that the server uses, so the reported paths match the server's paths. The server's Compose file mounts the media library at `/media`.
 
 The container must join the Docker network where NATS runs, so `nats` resolves to the NATS service:
