@@ -1,7 +1,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use streamarr_library_watcher::{Change, FileChange, Library, LibraryWatcher, Settings};
 use tempfile::TempDir;
@@ -391,8 +392,6 @@ mod file_changes {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn should_report_a_file_as_changed_when_the_watcher_cannot_read_the_file() {
-        use std::os::unix::fs::PermissionsExt;
-
         struct Unlocked<'a>(&'a Path);
 
         impl Drop for Unlocked<'_> {
@@ -468,6 +467,51 @@ mod folders {
         let mut changes = fixture.changes_until_reported(&movies, &files).await;
         changes.sort_by(|left, right| left.path.cmp(&right.path));
         assert_eq!(changes, files.map(|file| changed(library_id, &file)));
+    }
+
+    // macOS reports both renames of a path as one rename without a direction. Production runs on
+    // Linux.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn should_report_the_old_folder_as_deleted_before_the_new_files_when_a_folder_is_replaced()
+     {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let title = fixture.folder("movies/Title");
+        append(&title.join("old.mkv"));
+        let archive = fixture.folder("archive");
+        let replacement = fixture.folder("downloads/Title");
+        append(&replacement.join("new.mkv"));
+        let library_id = fixture.add_library(&movies);
+        fixture.settle_earlier_writes(&movies).await;
+        let new_file = title.join("new.mkv");
+
+        fs::rename(&title, archive.join("Title")).expect("a folder moved out of the library");
+        fs::rename(&replacement, &title).expect("a folder moved into the library");
+
+        assert_eq!(
+            fixture
+                .changes_until_reported(&movies, &[title.clone(), new_file.clone()])
+                .await,
+            [deleted(library_id, &title), changed(library_id, &new_file)]
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_nothing_when_the_metadata_of_a_folder_changes() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let movie = fixture.folder("movies/Movie (2024)");
+        append(&movie.join("Movie (2024).mkv"));
+        fixture.add_library(&movies);
+        fixture.settle_earlier_writes(&movies).await;
+
+        fs::set_permissions(&movie, fs::Permissions::from_mode(0o700)).expect("a changed mode");
+        File::open(&movie)
+            .and_then(|folder| folder.set_modified(SystemTime::now()))
+            .expect("a touched folder");
+
+        assert_eq!(fixture.changes_until_settled(&movies).await, []);
     }
 
     #[tokio::test]

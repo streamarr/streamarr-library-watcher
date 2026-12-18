@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 
-use notify_debouncer_mini::notify::event::{CreateKind, ModifyKind};
+use notify_debouncer_mini::notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify_debouncer_mini::notify::{
     self, Config, Event, EventHandler, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
     WatcherKind,
@@ -15,6 +15,10 @@ use walkdir::WalkDir;
 /// notify reports a folder that appears as one path and reports nothing for the files that the
 /// folder already holds, as after a move into a library. The debouncer then waits for each file
 /// as for any other change.
+///
+/// The debouncer receives a folder path only when an event removes or moves away the entry at
+/// that path. A folder path that settles therefore held an entry that is gone, even when another
+/// folder took the path before the path settled.
 pub(crate) struct NewFolderWatcher(Arc<Mutex<RecommendedWatcher>>);
 
 impl Watcher for NewFolderWatcher {
@@ -25,12 +29,19 @@ impl Watcher for NewFolderWatcher {
             {
                 let event_handler = Arc::clone(&event_handler);
                 move |result: notify::Result<Event>| {
-                    if let Ok(event) = &result {
-                        for folder in new_folders_in(event) {
-                            // The receiver only closes when the library watcher shuts down.
-                            let _ = new_folders.send(folder);
+                    let result = match result {
+                        Ok(event) => {
+                            for folder in new_folders_in(&event) {
+                                // The receiver only closes when the library watcher shuts down.
+                                let _ = new_folders.send(folder);
+                            }
+                            match without_folders_that_remain(event) {
+                                Some(event) => Ok(event),
+                                None => return,
+                            }
                         }
-                    }
+                        Err(error) => Err(error),
+                    };
                     lock(&event_handler).handle_event(result);
                 }
             },
@@ -92,12 +103,39 @@ fn new_folders_in(event: &Event) -> Vec<PathBuf> {
     event
         .paths
         .iter()
-        .filter(|path| {
-            path.symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_dir())
-        })
+        .filter(|path| is_folder(path))
         .cloned()
         .collect()
+}
+
+/// Returns `event` without the folders that the event leaves in place, or `None` when no path
+/// remains.
+fn without_folders_that_remain(event: Event) -> Option<Event> {
+    if event.paths.is_empty() {
+        return Some(event);
+    }
+    let paths: Vec<PathBuf> = event
+        .paths
+        .iter()
+        .enumerate()
+        .filter(|(index, path)| removes(&event.kind, *index) || !is_folder(path))
+        .map(|(_, path)| path.clone())
+        .collect();
+    (!paths.is_empty()).then_some(Event { paths, ..event })
+}
+
+/// Whether `kind` removes or moves away the entry at the path with `index`.
+fn removes(kind: &EventKind, index: usize) -> bool {
+    match kind {
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => true,
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => index == 0,
+        _ => false,
+    }
+}
+
+fn is_folder(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
 }
 
 fn files_in(folder: &Path) -> impl Iterator<Item = PathBuf> {

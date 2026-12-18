@@ -122,13 +122,12 @@ struct Reporter {
 impl DebounceEventHandler for Reporter {
     fn handle_event(&mut self, result: DebounceEventResult) {
         match result {
-            Ok(DebouncedEventBatch::Events(events)) => {
-                for event in events {
-                    if event.kind == DebouncedEventKind::Any {
-                        self.report(event.path);
-                    }
-                }
-            }
+            Ok(DebouncedEventBatch::Events(events)) => self.report(
+                events
+                    .into_iter()
+                    .filter(|event| event.kind == DebouncedEventKind::Any)
+                    .map(|event| event.path),
+            ),
             Ok(DebouncedEventBatch::Rescan) => warn!(
                 "The event buffer overflowed. The library watcher may have missed changes, and the next scan picks them up"
             ),
@@ -139,22 +138,30 @@ impl DebounceEventHandler for Reporter {
 }
 
 impl Reporter {
-    fn report(&self, path: PathBuf) {
-        let Some(change) = change_of(&path) else {
-            return;
-        };
-        // The lock covers the send, so no change for a library is sent after `remove_library`
-        // returns. The metadata read above stays outside the lock.
+    fn report(&self, settled_paths: impl Iterator<Item = PathBuf>) {
+        let mut changes: Vec<(PathBuf, Change)> = settled_paths
+            .map(|path| {
+                let change = change_of(&path);
+                (path, change)
+            })
+            .collect();
+        // The files of a folder that replaced another folder can settle in the same batch as the
+        // deletion of the old folder. The server must get the deletion first.
+        changes.sort_by_key(|(_, change)| *change != Change::Deleted);
+
+        // The lock covers the sends, so no change for a library is sent after `remove_library`
+        // returns. The metadata reads above stay outside the lock.
         let folders = lock(&self.folders);
-        let Some(library_id) = library_of(&folders, &path) else {
-            return;
-        };
-        // The receiver only closes when nobody listens for changes any more.
-        let _ = self.changes.send(FileChange {
-            library_id,
-            path,
-            change,
-        });
+        for (path, change) in changes {
+            if let Some(library_id) = library_of(&folders, &path) {
+                // The receiver only closes when nobody listens for changes any more.
+                let _ = self.changes.send(FileChange {
+                    library_id,
+                    path,
+                    change,
+                });
+            }
+        }
     }
 }
 
@@ -167,13 +174,14 @@ fn library_of(folders: &HashMap<Uuid, PathBuf>, path: &Path) -> Option<Uuid> {
         .map(|(id, _)| *id)
 }
 
-/// Returns no change for an existing folder.
-fn change_of(path: &Path) -> Option<Change> {
+fn change_of(path: &Path) -> Change {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => None,
-        Err(error) if error.kind() == ErrorKind::NotFound => Some(Change::Deleted),
+        // `NewFolderWatcher` passes on a folder path only for a removal, so the entry that
+        // settled at this path is gone, even when another folder took the path.
+        Ok(metadata) if metadata.is_dir() => Change::Deleted,
+        Err(error) if error.kind() == ErrorKind::NotFound => Change::Deleted,
         // A path that may still exist is reported as changed, so the server reads it and decides.
-        Ok(_) | Err(_) => Some(Change::Changed),
+        Ok(_) | Err(_) => Change::Changed,
     }
 }
 
