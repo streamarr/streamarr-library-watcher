@@ -147,7 +147,7 @@ fn append(path: &Path) {
 }
 
 /// Appends to `path` at short intervals for `duration`, as a copy into the library does, and
-/// returns the time of the last write.
+/// returns the time just before the last write.
 ///
 /// The interval only paces the copy. The tests wait on reported changes, never on this interval.
 fn keep_changing(path: &Path, duration: Duration) -> JoinHandle<Instant> {
@@ -155,8 +155,8 @@ fn keep_changing(path: &Path, duration: Duration) -> JoinHandle<Instant> {
     tokio::spawn(async move {
         let started = Instant::now();
         loop {
-            append(&path);
             let written = Instant::now();
+            append(&path);
             if started.elapsed() >= duration {
                 return written;
             }
@@ -233,7 +233,9 @@ mod file_changes {
 
     #[tokio::test]
     async fn should_wait_one_stabilization_period_when_a_new_file_does_not_change() {
-        let mut fixture = Fixture::start(LONG_STABILIZATION_PERIOD);
+        // Long enough that the delivery time of the operating system stays well below one period.
+        let stabilization_period = Duration::from_secs(2);
+        let mut fixture = Fixture::start(stabilization_period);
         let movies = fixture.folder("movies");
         fixture.add_library(&movies);
         let path = movies.join("Movie (2024).mkv");
@@ -242,10 +244,10 @@ mod file_changes {
         append(&path);
         fixture.next_change_for(&path).await;
 
+        let waited = written.elapsed();
         assert!(
-            written.elapsed() >= LONG_STABILIZATION_PERIOD,
-            "the change arrived {:?} after the write",
-            written.elapsed()
+            waited >= stabilization_period && waited < stabilization_period * 2,
+            "the change arrived {waited:?} after the write"
         );
     }
 
@@ -273,20 +275,27 @@ mod file_changes {
         let mut fixture = Fixture::start(LONG_STABILIZATION_PERIOD);
         let movies = fixture.folder("movies");
         fixture.add_library(&movies);
-        let copying = keep_changing(
-            &movies.join("Copying (2024).mkv"),
-            LONG_STABILIZATION_PERIOD * 5,
-        );
+        let copying = movies.join("Copying (2024).mkv");
+        append(&copying);
+        let copy = keep_changing(&copying, Duration::MAX);
         let settled = movies.join("Settled (2024).mkv");
 
         append(&settled);
-        fixture.next_change_for(&settled).await;
+        let mut changes = Vec::new();
+        loop {
+            let change = fixture.next_change().await;
+            if change.path == settled {
+                break;
+            }
+            changes.push(change);
+        }
+        copy.abort();
 
-        assert!(
-            !copying.is_finished(),
-            "the settled file must be reported while the other file is still changing"
+        assert_eq!(
+            changes,
+            [],
+            "the settled file must be the first report while the copy goes on"
         );
-        copying.abort();
     }
 
     #[tokio::test]
