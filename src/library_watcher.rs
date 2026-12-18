@@ -133,10 +133,13 @@ impl DebounceEventHandler for Reporter {
 
 impl Reporter {
     fn report(&self, path: PathBuf) {
-        let Some(library_id) = library_of(&lock(&self.folders), &path) else {
+        let Some(change) = change_of(&path) else {
             return;
         };
-        let Some(change) = change_of(&path) else {
+        // The lock covers the send, so no change for a library is sent after `remove_library`
+        // returns. The metadata read above stays outside the lock.
+        let folders = lock(&self.folders);
+        let Some(library_id) = library_of(&folders, &path) else {
             return;
         };
         // The receiver only closes when nobody listens for changes any more.

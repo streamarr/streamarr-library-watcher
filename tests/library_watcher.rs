@@ -506,6 +506,111 @@ mod library_matching {
 mod library_set {
     use super::*;
 
+    /// Keeps `path` changing and returns once the debouncer holds a pending change for `path`.
+    ///
+    /// The marker in `marker_folder` settles one stabilization period after its write. By then
+    /// the earlier events for `path` have reached the debouncer, and the writes keep `path`
+    /// pending.
+    async fn keep_pending(
+        fixture: &mut Fixture,
+        path: &Path,
+        marker_folder: &Path,
+    ) -> JoinHandle<Instant> {
+        append(path);
+        let copy = keep_changing(path, Duration::MAX);
+        let marker = marker_folder.join("marker");
+        append(&marker);
+        fixture.next_change_for(&marker).await;
+        copy
+    }
+
+    #[tokio::test]
+    async fn should_report_a_later_library_when_a_library_is_removed_from_an_empty_set() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        fixture
+            .watcher
+            .remove_library(Uuid::new_v4())
+            .expect("an ignored removal");
+        let movies = fixture.folder("movies");
+        let movies_id = fixture.add_library(&movies);
+        let path = movies.join("Movie (2024).mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(movies_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_the_files_of_the_sole_library_when_the_library_is_removed_and_added_again()
+     {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let movies_id = fixture.add_library(&movies);
+        fixture
+            .watcher
+            .remove_library(movies_id)
+            .expect("a removed library");
+        fixture
+            .watcher
+            .add_library(Library {
+                id: movies_id,
+                folder: movies.clone(),
+            })
+            .expect("a library added again");
+        let path = movies.join("Movie (2024).mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(movies_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_nothing_for_a_pending_change_when_its_library_is_removed() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let shows = fixture.folder("shows");
+        let movies_id = fixture.add_library(&movies);
+        fixture.add_library(&shows);
+        let copy = keep_pending(&mut fixture, &movies.join("Movie (2024).mkv"), &shows).await;
+
+        fixture
+            .watcher
+            .remove_library(movies_id)
+            .expect("a removed library");
+        copy.abort();
+
+        assert_eq!(fixture.changes_until_settled(&shows).await, []);
+    }
+
+    #[tokio::test]
+    async fn should_report_a_pending_change_for_the_enclosing_library_when_the_nested_library_is_removed()
+     {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let special = fixture.folder("movies/special");
+        let movies_id = fixture.add_library(&movies);
+        let special_id = fixture.add_library(&special);
+        let path = special.join("Movie (2024).mkv");
+        let copy = keep_pending(&mut fixture, &path, &movies).await;
+
+        fixture
+            .watcher
+            .remove_library(special_id)
+            .expect("a removed library");
+        copy.abort();
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(movies_id, &path)
+        );
+    }
+
     #[tokio::test]
     async fn should_report_the_files_of_a_library_when_the_library_is_added_to_a_watched_set() {
         let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
