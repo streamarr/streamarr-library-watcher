@@ -503,6 +503,10 @@ mod folders {
 
         fs::rename(&title, archive.join("Title")).expect("a folder moved out of the library");
         fs::rename(&replacement, &title).expect("a folder moved into the library");
+        // An importer sets the folder's mode a moment after the move, once the walk has handed
+        // the new file to the debouncer. The pause only places the mode change there.
+        tokio::time::sleep(WRITE_INTERVAL).await;
+        fs::set_permissions(&title, fs::Permissions::from_mode(0o750)).expect("a changed mode");
 
         assert_eq!(
             fixture
