@@ -85,7 +85,7 @@ Tests in `tests/library_watcher.rs` drive the public `LibraryWatcher` with real 
 | `shouldReturnFalseWhenFileDoesNotExist` | Rust | `file_changes::should_report_a_file_as_deleted_when_the_file_is_deleted_before_it_stops_changing` |
 | `shouldReturnFalseWhenFileIsDeletedDuringCheck` | Rust | `file_changes::should_report_a_file_as_deleted_when_the_file_is_deleted_before_it_stops_changing` |
 | `shouldReturnFalseWhenMaxWaitExceeded` | No counterpart | The max wait freed the thread that polled the file size. The library watcher polls no file and holds no thread per file. |
-| `shouldReturnFalseWhenFileIsInaccessible` | Rust | `file_changes::should_report_a_file_as_changed_when_the_watcher_cannot_read_the_file` |
+| `shouldReturnFalseWhenFileIsInaccessible` | Rust | `file_changes::should_report_a_file_as_changed_when_the_watcher_cannot_read_the_file` runs only on Linux, because macOS sends no event for a path that the process cannot read. |
 | `shouldReturnTrueWhenFileIsZeroBytes` | Rust | `file_changes::should_report_a_new_file_as_changed_when_the_file_stops_changing` creates an empty file. |
 | `shouldReturnFalseWhenInterrupted` | Rust | `shutdown::should_end_the_change_stream_without_reporting_a_pending_change_when_the_watcher_shuts_down` |
 

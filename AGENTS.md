@@ -5,7 +5,7 @@
 - `cargo test` runs every test. `cargo test <name>` runs the tests whose names contain `<name>`.
 - `cargo fmt` formats the code. Format before committing. CI runs `cargo fmt --check`.
 - `cargo clippy --all-targets -- -D warnings` lints the code. CI fails on any Clippy warning.
-- CI runs on Linux, where `notify` uses inotify. On macOS, `notify` uses FSEvents, so a local run does not prove Linux behavior. `docker run --rm -v "$PWD":/src -w /src rust:<pinned version> cargo test` runs the tests on Linux.
+- CI runs on Linux, where `notify` uses inotify. On macOS, `notify` uses FSEvents, so a local run does not prove Linux behavior. `docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN=<pinned version> -v "$PWD":/src:ro -w /src rust:<pinned version> cargo test` runs the tests on Linux. The command runs as your own user, because root reads every file and the test of an unreadable file then fails.
 - [Java watcher test mapping](docs/java-watcher-test-mapping.md) maps each test of the Java code that watched library folders to a Rust test, a server test or no counterpart. Keep the mapping current when a mapped Rust test changes its name.
 
 ## Engineering Philosophy
@@ -53,7 +53,7 @@
 
 ## Settled Decisions (do not revisit without an ADR)
 - Architectural decisions live in the canonical [`streamarr/streamarr-adr`](https://github.com/streamarr/streamarr-adr) repository. Read the relevant ADR before revisiting a decision. Record a newly settled decision there with its `adr/template.adoc` and the next repository-wide number.
-- **The library watcher knows paths, not media** ([ADR 0121](https://github.com/streamarr/streamarr-adr/blob/main/adr/0121-a-separate-rust-library-watcher-reports-changed-and-deleted-paths-and-the-server-decides-which-changes-matter.adoc)). The library watcher reports every changed or deleted path under a library folder. The server decides which files to ignore, which extensions to reject and which files are subtitle files. Never filter files by name or extension here.
+- **The library watcher knows paths, not media** ([ADR 0121](https://github.com/streamarr/streamarr-adr/blob/main/adr/0121-a-separate-rust-library-watcher-reports-changed-and-deleted-paths-and-the-server-decides-which-changes-matter.adoc)). The library watcher reports every changed or deleted file under a library folder. When a folder appears, the library watcher reports each file inside the folder and never the folder itself. When a folder is deleted or moved away, the library watcher reports the folder path once as deleted, and the server treats that path as covering every file under the folder. The server decides which files to ignore, which extensions to reject and which files are subtitle files. Never filter files by name or extension here.
 - **No database**: the library watcher has no database driver and never connects to PostgreSQL. The library watcher mounts the media library read-only at the server's path, so reported paths match the server's paths.
 - **Messages**: NATS carries messages between Streamarr processes ([ADR 0120](https://github.com/streamarr/streamarr-adr/blob/main/adr/0120-streamarr-processes-exchange-protobuf-messages-through-nats-and-playback-never-depends-on-nats.adoc)). The server owns the `.proto` files. The library watcher uses the Rust crate that the Buf Schema Registry generates and keeps no copy of the definitions.
 - **Runtime**: `tokio` is the async runtime, because `async-nats` requires `tokio`.
