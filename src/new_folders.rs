@@ -1,3 +1,5 @@
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -16,9 +18,11 @@ use walkdir::WalkDir;
 /// folder already holds, as after a move into a library. The debouncer then waits for each file
 /// as for any other change.
 ///
+/// The watcher also records each path at which an event removes or moves away an entry, before
+/// the debouncer receives the event.
+///
 /// The debouncer receives a folder path only when an event removes or moves away the entry at
-/// that path. A folder path that settles therefore held an entry that is gone, even when another
-/// folder took the path before the path settled.
+/// that path, or when the watcher cannot tell that the path is a folder.
 pub(crate) struct NewFolderWatcher {
     /// `None` only while the watcher drops.
     watcher: Option<Arc<Mutex<RecommendedWatcher>>>,
@@ -35,6 +39,9 @@ impl Watcher for NewFolderWatcher {
         let callback = Callback {
             event_handler: Arc::clone(&event_handler),
             new_folders,
+            removals: HANDED_OVER_REMOVALS
+                .take()
+                .expect("the debouncer builds the watcher inside recording_removals_in"),
             _alive: callback_alive,
         };
         let watcher = RecommendedWatcher::new(callback, config)?;
@@ -84,10 +91,12 @@ impl Drop for NewFolderWatcher {
     }
 }
 
-/// The notify callback, which hands each new folder to the walk and passes on the events.
+/// The notify callback, which hands each new folder to the walk, records each removal and passes
+/// on the events.
 struct Callback<F> {
     event_handler: Arc<Mutex<F>>,
     new_folders: mpsc::Sender<PathBuf>,
+    removals: Removals,
     /// Never sends. `NewFolderWatcher` waits until this sender drops.
     _alive: mpsc::Sender<()>,
 }
@@ -99,6 +108,9 @@ impl<F: EventHandler> EventHandler for Callback<F> {
                 for folder in new_folders_in(&event) {
                     // The receiver only closes when the library watcher shuts down.
                     let _ = self.new_folders.send(folder);
+                }
+                for path in removed_paths(&event) {
+                    self.removals.record(path);
                 }
                 match without_folders_that_remain(event) {
                     Some(event) => Ok(event),
@@ -170,6 +182,15 @@ fn without_folders_that_remain(event: Event) -> Option<Event> {
     (!paths.is_empty()).then_some(Event { paths, ..event })
 }
 
+fn removed_paths(event: &Event) -> impl Iterator<Item = &PathBuf> {
+    event
+        .paths
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| removes(&event.kind, *index))
+        .map(|(_, path)| path)
+}
+
 /// Whether `kind` removes or moves away the entry at the path with `index`.
 fn removes(kind: &EventKind, index: usize) -> bool {
     match kind {
@@ -192,6 +213,37 @@ fn files_in(folder: &Path) -> impl Iterator<Item = PathBuf> {
         .filter_map(Result::ok)
         .filter(|entry| !entry.file_type().is_dir())
         .map(walkdir::DirEntry::into_path)
+}
+
+/// The paths at which an event removed or moved away an entry, each kept until the path settles.
+#[derive(Clone, Default)]
+pub(crate) struct Removals(Arc<Mutex<HashSet<PathBuf>>>);
+
+impl Removals {
+    fn record(&self, path: &Path) {
+        lock(&self.0).insert(path.to_owned());
+    }
+
+    /// Whether an event removed or moved away the entry at `path` since `path` last settled.
+    pub(crate) fn take(&self, path: &Path) -> bool {
+        lock(&self.0).remove(path)
+    }
+}
+
+thread_local! {
+    static HANDED_OVER_REMOVALS: Cell<Option<Removals>> = const { Cell::new(None) };
+}
+
+/// Runs `build`, so that the `NewFolderWatcher` that `build` creates records removals in
+/// `removals`.
+///
+/// The debouncer builds the watcher itself and passes the watcher only notify's config. The
+/// removals therefore reach the watcher through this thread.
+pub(crate) fn recording_removals_in<T>(removals: &Removals, build: impl FnOnce() -> T) -> T {
+    HANDED_OVER_REMOVALS.set(Some(removals.clone()));
+    let built = build();
+    HANDED_OVER_REMOVALS.set(None);
+    built
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

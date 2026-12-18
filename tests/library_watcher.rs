@@ -61,6 +61,21 @@ impl Fixture {
         id
     }
 
+    /// Returns once notify has handed the library watcher every event that the kernel queued
+    /// before this call.
+    ///
+    /// notify reads file events and answers requests on one thread, in passes. Each request waits
+    /// for its answer, so the requests after the first wait for a later pass than the pass that
+    /// read the earlier events.
+    #[cfg(target_os = "linux")]
+    fn let_notify_deliver_queued_events(&mut self) {
+        let folder = self.folder("unrelated");
+        for _ in 0..2 {
+            let id = self.add_library(&folder);
+            self.watcher.remove_library(id).expect("a removed library");
+        }
+    }
+
     async fn next_change(&mut self) -> FileChange {
         timeout(HANG_GUARD, self.changes.recv())
             .await
@@ -512,6 +527,33 @@ mod folders {
             .expect("a touched folder");
 
         assert_eq!(fixture.changes_until_settled(&movies).await, []);
+    }
+
+    // On macOS, notify restarts its FSEvents stream for each added or removed library, and the
+    // restarted stream can report earlier writes again. Production runs on Linux.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn should_report_nothing_when_a_folder_changes_while_the_watcher_cannot_reach_the_folder()
+    {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let shows = fixture.folder("shows");
+        let show = fixture.folder("shows/Show (2024)");
+        let season = fixture.folder("shows/Show (2024)/Season 01");
+        append(&season.join("Show (2024) - S01E01.mkv"));
+        fixture.add_library(&shows);
+        fixture.settle_earlier_writes(&shows).await;
+        let open_season = File::open(&season).expect("an open folder");
+
+        fs::set_permissions(&show, fs::Permissions::from_mode(0o600))
+            .expect("a folder that cannot be searched");
+        open_season
+            .set_modified(SystemTime::now())
+            .expect("a touched folder");
+        fixture.let_notify_deliver_queued_events();
+        fs::set_permissions(&show, fs::Permissions::from_mode(0o755))
+            .expect("a folder that can be searched again");
+
+        assert_eq!(fixture.changes_until_settled(&shows).await, []);
     }
 
     #[tokio::test]

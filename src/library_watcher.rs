@@ -13,7 +13,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::Settings;
-use crate::new_folders::NewFolderWatcher;
+use crate::new_folders::{self, NewFolderWatcher, Removals};
 
 /// A library whose folder the library watcher watches.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,8 +61,10 @@ impl LibraryWatcher {
         let (changes, receiver) = mpsc::unbounded_channel();
         let folders = LibraryFolders::default();
         let (reporter_alive, reporter_dropped) = std::sync::mpsc::channel();
+        let removals = Removals::default();
         let reporter = Reporter {
             folders: Arc::clone(&folders),
+            removals: removals.clone(),
             changes,
             _alive: reporter_alive,
         };
@@ -74,7 +76,8 @@ impl LibraryWatcher {
         let config = Config::default()
             .with_timeout(settings.stabilization_period)
             .with_notify_config(notify_config);
-        let debouncer = new_debouncer_opt(config, reporter)?;
+        let debouncer =
+            new_folders::recording_removals_in(&removals, || new_debouncer_opt(config, reporter))?;
 
         Ok((
             Self {
@@ -130,6 +133,7 @@ fn lock(folders: &LibraryFolders) -> MutexGuard<'_, HashMap<Uuid, PathBuf>> {
 /// Turns each path that the debouncer settles into a change for the path's library.
 struct Reporter {
     folders: LibraryFolders,
+    removals: Removals,
     changes: UnboundedSender<FileChange>,
     /// Never sends. `LibraryWatcher::shutdown` waits until this sender drops.
     _alive: std::sync::mpsc::Sender<()>,
@@ -156,9 +160,9 @@ impl DebounceEventHandler for Reporter {
 impl Reporter {
     fn report(&self, settled_paths: impl Iterator<Item = PathBuf>) {
         let mut changes: Vec<(PathBuf, Change)> = settled_paths
-            .map(|path| {
-                let change = change_of(&path);
-                (path, change)
+            .filter_map(|path| {
+                let removed = self.removals.take(&path);
+                change_of(&path, removed).map(|change| (path, change))
             })
             .collect();
         // The files of a folder that replaced another folder can settle in the same batch as the
@@ -190,14 +194,16 @@ fn library_of(folders: &HashMap<Uuid, PathBuf>, path: &Path) -> Option<Uuid> {
         .map(|(id, _)| *id)
 }
 
-fn change_of(path: &Path) -> Change {
+/// Returns the change at a settled `path`, where `removed` tells whether an event removed or
+/// moved away the entry at `path` while `path` was pending.
+fn change_of(path: &Path, removed: bool) -> Option<Change> {
     match std::fs::symlink_metadata(path) {
-        // `NewFolderWatcher` passes on a folder path only for a removal, so the entry that
-        // settled at this path is gone, even when another folder took the path.
-        Ok(metadata) if metadata.is_dir() => Change::Deleted,
-        Err(error) if error.kind() == ErrorKind::NotFound => Change::Deleted,
+        // A folder is reported only as the deletion of an entry that an event removed, even when
+        // another folder took the path. A folder that stayed in place holds the same files.
+        Ok(metadata) if metadata.is_dir() => removed.then_some(Change::Deleted),
+        Err(error) if error.kind() == ErrorKind::NotFound => Some(Change::Deleted),
         // A path that may still exist is reported as changed, so the server reads it and decides.
-        Ok(_) | Err(_) => Change::Changed,
+        Ok(_) | Err(_) => Some(Change::Changed),
     }
 }
 
@@ -213,6 +219,7 @@ mod tests {
         let (alive, _dropped) = std::sync::mpsc::channel();
         let mut reporter = Reporter {
             folders: LibraryFolders::default(),
+            removals: Removals::default(),
             changes,
             _alive: alive,
         };
