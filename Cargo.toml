@@ -6,14 +6,24 @@ rust-version = "1.100"
 publish = false
 
 [dependencies]
+async-nats = { version = "0.53.0", default-features = false, features = ["jetstream", "ring"] }
+# The Buf Schema Registry generates this crate from the server's `contracts` module. Get the version
+# for a module commit with `buf registry sdk version --module=buf.build/streamarr-org/contracts:<commit>
+# --plugin=buf.build/community/neoeinstein-prost`.
+contracts = { package = "streamarr-org_contracts_community_neoeinstein-prost", version = "=0.5.0-20261218194145-a0f42d628b4d.2", registry = "buf" }
+futures-util = { version = "0.3.34", default-features = false }
 notify-debouncer-mini = "0.8.0"
-tokio = { version = "1.54.2", features = ["sync"] }
+prost = "0.14.6"
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "tracing-log"] }
 uuid = "1.29.3"
 walkdir = "2.5.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = ["macros", "rt", "time"] }
+testcontainers = "0.29.2"
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "process", "rt", "time"] }
 tracing-test = "0.2.6"
 uuid = { version = "1.29.3", features = ["v4"] }
