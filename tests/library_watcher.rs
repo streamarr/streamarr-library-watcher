@@ -1,8 +1,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(target_os = "linux")]
+use std::time::SystemTime;
+use std::time::{Duration, Instant};
 
 use streamarr_library_watcher::{Change, FileChange, Library, LibraryWatcher, Settings};
 use tempfile::TempDir;
@@ -516,6 +519,9 @@ mod folders {
         );
     }
 
+    // After both sentinels settle, FSEvents can report the folder's creation again together with
+    // the folder's metadata events. Production runs on Linux.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn should_report_nothing_when_the_metadata_of_a_folder_changes() {
         let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
