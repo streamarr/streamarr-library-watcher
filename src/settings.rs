@@ -1,5 +1,4 @@
 use std::fmt;
-use std::num::NonZeroU64;
 use std::time::Duration;
 
 const STABILIZATION_PERIOD: &str = "LIBRARY_WATCHER_STABILIZATION_PERIOD";
@@ -17,8 +16,8 @@ impl Settings {
     ///
     /// # Errors
     ///
-    /// Returns an error that names the variable when a variable holds anything but a positive
-    /// whole number of seconds.
+    /// Returns an error that names the variable when a variable holds anything but a whole number
+    /// of seconds from 1 to 2147483647.
     pub fn from_env() -> Result<Self, SettingsError> {
         Self::from_lookup(|name| {
             std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
@@ -28,9 +27,10 @@ impl Settings {
     fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, SettingsError> {
         let stabilization_period = match lookup(STABILIZATION_PERIOD) {
             None => DEFAULT_STABILIZATION_PERIOD,
-            Some(value) => match value.parse::<NonZeroU64>() {
-                Ok(seconds) => Duration::from_secs(seconds.get()),
-                Err(_) => {
+            // The server reads the same variable as a Java `int`.
+            Some(value) => match value.parse::<i32>() {
+                Ok(seconds) if seconds > 0 => Duration::from_secs(seconds.unsigned_abs().into()),
+                _ => {
                     return Err(SettingsError {
                         variable: STABILIZATION_PERIOD,
                         value,
@@ -56,8 +56,10 @@ impl fmt::Display for SettingsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "{} must be a positive whole number of seconds, not {:?}",
-            self.variable, self.value
+            "{} must be a whole number of seconds from 1 to {}, not {:?}",
+            self.variable,
+            i32::MAX,
+            self.value
         )
     }
 }
@@ -93,6 +95,26 @@ mod tests {
     #[test]
     fn should_reject_the_stabilization_period_when_the_value_is_not_a_positive_integer() {
         for value in ["0", "-5", "1.5", "thirty", ""] {
+            assert!(
+                settings_with(Some(value)).is_err(),
+                "the stabilization period {value:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn should_wait_the_largest_stabilization_period_when_the_variable_holds_the_largest_java_int() {
+        let settings = settings_with(Some("2147483647")).unwrap();
+
+        assert_eq!(
+            settings.stabilization_period,
+            Duration::from_secs(2_147_483_647)
+        );
+    }
+
+    #[test]
+    fn should_reject_the_stabilization_period_when_the_value_exceeds_the_largest_java_int() {
+        for value in ["2147483648", "18446744073709551615"] {
             assert!(
                 settings_with(Some(value)).is_err(),
                 "the stabilization period {value:?} must be rejected"
