@@ -16,13 +16,18 @@ The library watcher needs the library folders mounted read-only at the paths tha
 
 Each push to `main` publishes the image `streamarr/streamarr-library-watcher:sha-<revision>` on Docker Hub. Each published release publishes `streamarr/streamarr-library-watcher:<version>`, and moves `latest` when the release is the newest. Each image holds `linux/amd64` and `linux/arm64`.
 
-The image runs as user and group `65532`, never as root. That user needs to read every library folder. Mount the media library read-only at the path that the server uses, so the reported paths match the server's paths:
+The image runs as user and group `65532`, never as root. That user needs to read every library folder. Mount the media library read-only at the path that the server uses, so the reported paths match the server's paths. The server's Compose file mounts the media library at `/media`.
+
+The container must join the Docker network where NATS runs, so `nats` resolves to the NATS service:
 
 ```sh
 docker run --name streamarr-library-watcher \
+  --network "$COMPOSE_NETWORK" \
   -e NATS_URL=nats://nats:4222 \
   -v /path/to/media:/media:ro \
   streamarr/streamarr-library-watcher:latest
 ```
 
-The library watcher stops on SIGTERM.
+Set `COMPOSE_NETWORK` to the network of the Compose project that runs NATS. Compose names that network `<project>_default`. The project name defaults to the name of the folder that holds `docker-compose.yml`. `docker network ls` lists the networks.
+
+SIGTERM stops the library watcher and its retries. The library watcher keeps pending changes only in memory, so it drops each change that JetStream has not acknowledged. A scan picks up those changes.
