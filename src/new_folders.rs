@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use notify_debouncer_mini::notify::event::{CreateKind, ModifyKind, RenameMode};
 use notify_debouncer_mini::notify::{
@@ -19,52 +19,95 @@ use walkdir::WalkDir;
 /// The debouncer receives a folder path only when an event removes or moves away the entry at
 /// that path. A folder path that settles therefore held an entry that is gone, even when another
 /// folder took the path before the path settled.
-pub(crate) struct NewFolderWatcher(Arc<Mutex<RecommendedWatcher>>);
+pub(crate) struct NewFolderWatcher {
+    /// `None` only while the watcher drops.
+    watcher: Option<Arc<Mutex<RecommendedWatcher>>>,
+    walk: Option<JoinHandle<()>>,
+    /// Disconnects once notify drops the callback.
+    callback_dropped: Receiver<()>,
+}
 
 impl Watcher for NewFolderWatcher {
     fn new<F: EventHandler>(event_handler: F, config: Config) -> notify::Result<Self> {
         let event_handler = Arc::new(Mutex::new(event_handler));
         let (new_folders, appeared_folders) = mpsc::channel();
-        let watcher = RecommendedWatcher::new(
-            {
-                let event_handler = Arc::clone(&event_handler);
-                move |result: notify::Result<Event>| {
-                    let result = match result {
-                        Ok(event) => {
-                            for folder in new_folders_in(&event) {
-                                // The receiver only closes when the library watcher shuts down.
-                                let _ = new_folders.send(folder);
-                            }
-                            match without_folders_that_remain(event) {
-                                Some(event) => Ok(event),
-                                None => return,
-                            }
-                        }
-                        Err(error) => Err(error),
-                    };
-                    lock(&event_handler).handle_event(result);
-                }
-            },
-            config,
-        )?;
+        let (callback_alive, callback_dropped) = mpsc::channel();
+        let callback = Callback {
+            event_handler: Arc::clone(&event_handler),
+            new_folders,
+            _alive: callback_alive,
+        };
+        let watcher = RecommendedWatcher::new(callback, config)?;
         let watcher = Arc::new(Mutex::new(watcher));
         let walked_watcher = Arc::downgrade(&watcher);
-        thread::Builder::new()
+        let walk = thread::Builder::new()
             .name("library watcher folder walk".to_owned())
             .spawn(move || report_files(&appeared_folders, &walked_watcher, &event_handler))?;
-        Ok(Self(watcher))
+        Ok(Self {
+            watcher: Some(watcher),
+            walk: Some(walk),
+            callback_dropped,
+        })
     }
 
     fn watch(&mut self, path: &Path, recursive_mode: RecursiveMode) -> notify::Result<()> {
-        lock(&self.0).watch(path, recursive_mode)
+        lock(self.watcher()).watch(path, recursive_mode)
     }
 
     fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
-        lock(&self.0).unwatch(path)
+        lock(self.watcher()).unwatch(path)
     }
 
     fn kind() -> WatcherKind {
         RecommendedWatcher::kind()
+    }
+}
+
+impl NewFolderWatcher {
+    fn watcher(&self) -> &Mutex<RecommendedWatcher> {
+        self.watcher
+            .as_deref()
+            .expect("the watcher lives until the watcher drops")
+    }
+}
+
+impl Drop for NewFolderWatcher {
+    /// Returns once the walk and the notify callback have finished.
+    fn drop(&mut self) {
+        // The walk holds only a weak reference, so the watch ends here unless the walk is waiting
+        // for `watched_paths`. The walk then stops at its next entry.
+        self.watcher = None;
+        if let Some(walk) = self.walk.take() {
+            let _ = walk.join();
+        }
+        let _ = self.callback_dropped.recv();
+    }
+}
+
+/// The notify callback, which hands each new folder to the walk and passes on the events.
+struct Callback<F> {
+    event_handler: Arc<Mutex<F>>,
+    new_folders: mpsc::Sender<PathBuf>,
+    /// Never sends. `NewFolderWatcher` waits until this sender drops.
+    _alive: mpsc::Sender<()>,
+}
+
+impl<F: EventHandler> EventHandler for Callback<F> {
+    fn handle_event(&mut self, result: notify::Result<Event>) {
+        let result = match result {
+            Ok(event) => {
+                for folder in new_folders_in(&event) {
+                    // The receiver only closes when the library watcher shuts down.
+                    let _ = self.new_folders.send(folder);
+                }
+                match without_folders_that_remain(event) {
+                    Some(event) => Ok(event),
+                    None => return,
+                }
+            }
+            Err(error) => Err(error),
+        };
+        lock(&self.event_handler).handle_event(result);
     }
 }
 
@@ -74,17 +117,20 @@ fn report_files<F: EventHandler>(
     event_handler: &Mutex<F>,
 ) {
     for folder in appeared_folders {
-        let Some(watcher) = watcher.upgrade() else {
+        let Some(running) = watcher.upgrade() else {
             return;
         };
         // notify's inotify loop watches a new folder only after it delivers the folder's event,
         // so a walk before then misses a file that appears in between. The same loop answers
         // `watched_paths` only after it watches the new folder. FSEvents needs no such wait,
         // because FSEvents watches every folder under a library from the start.
-        let _ = lock(&watcher).watched_paths();
-        drop(watcher);
+        let _ = lock(&running).watched_paths();
+        drop(running);
 
         for file in files_in(&folder) {
+            if watcher.strong_count() == 0 {
+                return;
+            }
             lock(event_handler).handle_event(Ok(
                 Event::new(EventKind::Create(CreateKind::File)).add_path(file)
             ));

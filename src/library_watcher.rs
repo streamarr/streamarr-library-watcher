@@ -43,6 +43,8 @@ type LibraryFolders = Arc<Mutex<HashMap<Uuid, PathBuf>>>;
 pub struct LibraryWatcher {
     debouncer: Debouncer<NewFolderWatcher>,
     folders: LibraryFolders,
+    /// Disconnects once the debouncer thread drops the reporter.
+    reporter_dropped: std::sync::mpsc::Receiver<()>,
 }
 
 impl LibraryWatcher {
@@ -58,9 +60,11 @@ impl LibraryWatcher {
     ) -> Result<(Self, UnboundedReceiver<FileChange>), notify::Error> {
         let (changes, receiver) = mpsc::unbounded_channel();
         let folders = LibraryFolders::default();
+        let (reporter_alive, reporter_dropped) = std::sync::mpsc::channel();
         let reporter = Reporter {
             folders: Arc::clone(&folders),
             changes,
+            _alive: reporter_alive,
         };
         // Access events would turn every read of a file into a change. A soft link is reported
         // as its own path, and the server decides what the link means.
@@ -72,7 +76,14 @@ impl LibraryWatcher {
             .with_notify_config(notify_config);
         let debouncer = new_debouncer_opt(config, reporter)?;
 
-        Ok((Self { debouncer, folders }, receiver))
+        Ok((
+            Self {
+                debouncer,
+                folders,
+                reporter_dropped,
+            },
+            receiver,
+        ))
     }
 
     /// Starts watching the library's folder and everything under the folder.
@@ -101,11 +112,14 @@ impl LibraryWatcher {
         self.debouncer.watcher().unwatch(&folder)
     }
 
-    /// Stops watching every library folder.
+    /// Stops watching every library folder and returns once the library watcher has stopped
+    /// reading the library folders.
     ///
-    /// The change stream ends without reporting the paths that are still changing.
+    /// The change stream has ended when this method returns. The paths that were still changing
+    /// are not reported.
     pub fn shutdown(self) {
         drop(self.debouncer);
+        let _ = self.reporter_dropped.recv();
     }
 }
 
@@ -117,6 +131,8 @@ fn lock(folders: &LibraryFolders) -> MutexGuard<'_, HashMap<Uuid, PathBuf>> {
 struct Reporter {
     folders: LibraryFolders,
     changes: UnboundedSender<FileChange>,
+    /// Never sends. `LibraryWatcher::shutdown` waits until this sender drops.
+    _alive: std::sync::mpsc::Sender<()>,
 }
 
 impl DebounceEventHandler for Reporter {
@@ -194,9 +210,11 @@ mod tests {
     #[traced_test]
     fn should_warn_when_the_event_buffer_overflows() {
         let (changes, _receiver) = mpsc::unbounded_channel();
+        let (alive, _dropped) = std::sync::mpsc::channel();
         let mut reporter = Reporter {
             folders: LibraryFolders::default(),
             changes,
+            _alive: alive,
         };
 
         reporter.handle_event(Ok(DebouncedEventBatch::Rescan));

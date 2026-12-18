@@ -887,6 +887,8 @@ mod library_set {
 }
 
 mod shutdown {
+    use tokio::sync::mpsc::error::TryRecvError;
+
     use super::*;
 
     #[tokio::test]
@@ -904,11 +906,44 @@ mod shutdown {
 
         watcher.shutdown();
 
-        assert_eq!(
-            timeout(HANG_GUARD, changes.recv())
-                .await
-                .expect("an ended change stream within the hang guard"),
-            None
-        );
+        assert_eq!(changes.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    /// Returns the paths under `folder` that the process holds open.
+    #[cfg(target_os = "linux")]
+    fn open_paths_under(folder: &Path) -> Vec<PathBuf> {
+        fs::read_dir("/proc/self/fd")
+            .expect("the open file descriptors")
+            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .filter(|path| path.starts_with(folder))
+            .collect()
+    }
+
+    // Only Linux lists the open file descriptors of a process under /proc.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn should_stop_walking_a_new_folder_when_the_watcher_shuts_down() {
+        let mut fixture = Fixture::start(Duration::from_secs(60));
+        let movies = fixture.folder("movies");
+        fixture.add_library(&movies);
+        let download = fixture.folder("downloads/Season 01");
+        for episode in 0..20_000 {
+            File::create(download.join(format!("Show (2024) - S01E{episode:05}.mkv")))
+                .expect("an episode");
+        }
+        let season = movies.join("Season 01");
+        fs::rename(&download, &season).expect("a folder moved into the library");
+        let started = Instant::now();
+        while open_paths_under(&season).is_empty() {
+            assert!(
+                started.elapsed() < HANG_GUARD,
+                "the walk never opened the folder"
+            );
+            std::thread::yield_now();
+        }
+
+        fixture.watcher.shutdown();
+
+        assert_eq!(open_paths_under(&season), Vec::<PathBuf>::new());
     }
 }
