@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 
-# Without this, CodeRabbit reads this file alone and drops every setting made in its dashboard.
+# Use the dashboard settings for every value this file leaves unset.
 inheritance: true
 
 reviews:
@@ -8,8 +8,3 @@ reviews:
     # A stacked pull request targets another pull request's branch, not the default branch.
     base_branches:
       - '.*'
-  pre_merge_checks:
-    # The code style allows doc comments only on caller-visible contracts, so a coverage target
-    # for doc comments asks for comments the project does not want.
-    docstrings:
-      mode: 'off'
