@@ -1,0 +1,628 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use streamarr_library_watcher::{Change, FileChange, Library, LibraryWatcher, Settings};
+use tempfile::TempDir;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+const HANG_GUARD: Duration = Duration::from_secs(15);
+const SHORT_STABILIZATION_PERIOD: Duration = Duration::from_millis(300);
+const LONG_STABILIZATION_PERIOD: Duration = Duration::from_secs(1);
+const WRITE_INTERVAL: Duration = Duration::from_millis(100);
+
+struct Fixture {
+    watcher: LibraryWatcher,
+    changes: UnboundedReceiver<FileChange>,
+    root: PathBuf,
+    _temporary_folder: TempDir,
+}
+
+impl Fixture {
+    fn start(stabilization_period: Duration) -> Self {
+        let temporary_folder = tempfile::tempdir().expect("a temporary folder");
+        // macOS reports canonical paths, so libraries use the canonical temporary folder.
+        let root = temporary_folder
+            .path()
+            .canonicalize()
+            .expect("a canonical temporary folder");
+        let (watcher, changes) = LibraryWatcher::start(&Settings {
+            stabilization_period,
+        })
+        .expect("a started library watcher");
+
+        Self {
+            watcher,
+            changes,
+            root,
+            _temporary_folder: temporary_folder,
+        }
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        let folder = self.root.join(name);
+        fs::create_dir_all(&folder).expect("a folder");
+        folder
+    }
+
+    fn add_library(&mut self, folder: &Path) -> Uuid {
+        let id = Uuid::new_v4();
+        self.watcher
+            .add_library(Library {
+                id,
+                folder: folder.to_owned(),
+            })
+            .expect("a watched library folder");
+        id
+    }
+
+    async fn next_change(&mut self) -> FileChange {
+        timeout(HANG_GUARD, self.changes.recv())
+            .await
+            .expect("a change within the hang guard")
+            .expect("an open change stream")
+    }
+
+    async fn next_change_for(&mut self, path: &Path) -> FileChange {
+        loop {
+            let change = self.next_change().await;
+            if change.path == path {
+                return change;
+            }
+        }
+    }
+
+    /// Returns every change reported before two sentinel files in `folder` settle, without the
+    /// sentinels' own changes.
+    ///
+    /// The debouncer reports paths that settle at the same moment together, in no fixed order.
+    /// A path whose last event precedes the first sentinel settles no later than the first
+    /// sentinel. The second sentinel is written after the first sentinel's report, so the second
+    /// sentinel settles after every path reported with the first sentinel.
+    async fn changes_until_settled(&mut self, folder: &Path) -> Vec<FileChange> {
+        let mut changes = Vec::new();
+        for sentinel in ["first-sentinel", "second-sentinel"] {
+            let sentinel = folder.join(sentinel);
+            File::create(&sentinel).expect("a sentinel file");
+            loop {
+                let change = self.next_change().await;
+                if change.path == sentinel {
+                    break;
+                }
+                changes.push(change);
+            }
+        }
+        changes
+    }
+}
+
+fn changed(library_id: Uuid, path: &Path) -> FileChange {
+    FileChange {
+        library_id,
+        path: path.to_owned(),
+        change: Change::Changed,
+    }
+}
+
+fn deleted(library_id: Uuid, path: &Path) -> FileChange {
+    FileChange {
+        library_id,
+        path: path.to_owned(),
+        change: Change::Deleted,
+    }
+}
+
+fn append(path: &Path) {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(b"media"))
+        .expect("an appended file");
+}
+
+/// Appends to `path` at short intervals for `duration`, as a copy into the library does, and
+/// returns the time of the last write.
+///
+/// The interval only paces the copy. The tests wait on reported changes, never on this interval.
+fn keep_changing(path: &Path, duration: Duration) -> JoinHandle<Instant> {
+    let path = path.to_owned();
+    tokio::spawn(async move {
+        let started = Instant::now();
+        loop {
+            append(&path);
+            let written = Instant::now();
+            if started.elapsed() >= duration {
+                return written;
+            }
+            tokio::time::sleep(WRITE_INTERVAL).await;
+        }
+    })
+}
+
+mod file_changes {
+    use super::*;
+
+    #[tokio::test]
+    async fn should_report_a_new_file_as_changed_when_the_file_stops_changing() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let library_id = fixture.add_library(&movies);
+        let path = movies.join("Movie (2024).mkv");
+
+        File::create(&path).expect("an empty file");
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(library_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_modified_file_as_changed_when_the_file_stops_changing() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let path = movies.join("Movie (2024).mkv");
+        append(&path);
+        let library_id = fixture.add_library(&movies);
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(library_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_file_as_deleted_when_the_file_is_deleted() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let path = movies.join("Movie (2024).mkv");
+        append(&path);
+        let library_id = fixture.add_library(&movies);
+
+        fs::remove_file(&path).expect("a deleted file");
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            deleted(library_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_file_in_a_subfolder_when_the_library_folder_contains_the_subfolder() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let shows = fixture.folder("shows");
+        let season = fixture.folder("shows/Show (2024)/Season 01");
+        let library_id = fixture.add_library(&shows);
+        let path = season.join("Show (2024) - S01E01.mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(library_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_wait_one_stabilization_period_when_a_new_file_does_not_change() {
+        let mut fixture = Fixture::start(LONG_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        fixture.add_library(&movies);
+        let path = movies.join("Movie (2024).mkv");
+        let written = Instant::now();
+
+        append(&path);
+        fixture.next_change_for(&path).await;
+
+        assert!(
+            written.elapsed() >= LONG_STABILIZATION_PERIOD,
+            "the change arrived {:?} after the write",
+            written.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_file_only_after_the_file_stops_changing() {
+        let mut fixture = Fixture::start(LONG_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        fixture.add_library(&movies);
+        let path = movies.join("Movie (2024).mkv");
+
+        let last_write = keep_changing(&path, LONG_STABILIZATION_PERIOD * 2)
+            .await
+            .expect("a finished copy");
+        fixture.next_change_for(&path).await;
+
+        assert!(
+            last_write.elapsed() >= LONG_STABILIZATION_PERIOD,
+            "the change arrived {:?} after the last write",
+            last_write.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_settled_file_when_another_file_is_still_changing() {
+        let mut fixture = Fixture::start(LONG_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        fixture.add_library(&movies);
+        let copying = keep_changing(
+            &movies.join("Copying (2024).mkv"),
+            LONG_STABILIZATION_PERIOD * 5,
+        );
+        let settled = movies.join("Settled (2024).mkv");
+
+        append(&settled);
+        fixture.next_change_for(&settled).await;
+
+        assert!(
+            !copying.is_finished(),
+            "the settled file must be reported while the other file is still changing"
+        );
+        copying.abort();
+    }
+
+    #[tokio::test]
+    async fn should_report_a_file_once_when_the_file_changes_several_times_before_it_stops_changing()
+     {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let library_id = fixture.add_library(&movies);
+        let path = movies.join("Movie (2024).mkv");
+
+        for _ in 0..3 {
+            append(&path);
+        }
+
+        assert_eq!(
+            fixture.changes_until_settled(&movies).await,
+            [changed(library_id, &path)]
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_file_again_when_the_file_changes_after_it_was_reported() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let library_id = fixture.add_library(&movies);
+        let path = movies.join("Movie (2024).mkv");
+        append(&path);
+        fixture.next_change_for(&path).await;
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(library_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_file_as_deleted_when_the_file_is_deleted_before_it_stops_changing() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let library_id = fixture.add_library(&movies);
+        let path = movies.join("Movie (2024).mkv");
+
+        append(&path);
+        fs::remove_file(&path).expect("a deleted file");
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            deleted(library_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_file_as_changed_when_the_file_is_recreated_before_it_stops_changing() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let library_id = fixture.add_library(&movies);
+        let path = movies.join("Movie (2024).mkv");
+
+        append(&path);
+        fs::remove_file(&path).expect("a deleted file");
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(library_id, &path)
+        );
+    }
+
+    // macOS withholds events for paths that the process cannot read. Production runs on Linux.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn should_report_a_file_as_changed_when_the_watcher_cannot_read_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Unlocked<'a>(&'a Path);
+
+        impl Drop for Unlocked<'_> {
+            fn drop(&mut self) {
+                fs::set_permissions(self.0, fs::Permissions::from_mode(0o755))
+                    .expect("an unlocked folder");
+            }
+        }
+
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let locked = fixture.folder("movies/Movie (2024)");
+        let path = locked.join("Movie (2024).mkv");
+        append(&path);
+        let library_id = fixture.add_library(&movies);
+
+        append(&path);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("a locked folder");
+        let _unlocked = Unlocked(&locked);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(library_id, &path)
+        );
+    }
+}
+
+mod folders {
+    use super::*;
+
+    #[tokio::test]
+    async fn should_report_the_files_of_a_new_folder_and_not_the_folder_when_the_folder_appears() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let library_id = fixture.add_library(&movies);
+        let movie = fixture.folder("movies/Movie (2024)");
+        let video = movie.join("Movie (2024).mkv");
+        let subtitle = movie.join("Movie (2024).en.srt");
+
+        append(&video);
+        append(&subtitle);
+
+        let mut changes = fixture.changes_until_settled(&movies).await;
+        changes.sort_by(|left, right| left.path.cmp(&right.path));
+        assert_eq!(
+            changes,
+            [changed(library_id, &subtitle), changed(library_id, &video)]
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_the_files_of_a_folder_when_the_folder_is_moved_into_a_library() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let library_id = fixture.add_library(&movies);
+        let download = fixture.folder("downloads/Movie (2024)");
+        append(&download.join("Movie (2024).mkv"));
+        append(&download.join("Movie (2024).en.srt"));
+        let movie = movies.join("Movie (2024)");
+
+        fs::rename(&download, &movie).expect("a folder moved into the library");
+
+        let mut changes = fixture.changes_until_settled(&movies).await;
+        changes.sort_by(|left, right| left.path.cmp(&right.path));
+        assert_eq!(
+            changes,
+            [
+                changed(library_id, &movie.join("Movie (2024).en.srt")),
+                changed(library_id, &movie.join("Movie (2024).mkv")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_folder_as_deleted_when_the_folder_is_moved_out_of_a_library() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let movie = fixture.folder("movies/Movie (2024)");
+        append(&movie.join("Movie (2024).mkv"));
+        append(&movie.join("Movie (2024).en.srt"));
+        let archive = fixture.folder("archive");
+        let library_id = fixture.add_library(&movies);
+        // macOS can report writes made just before the watch started. Linux reports none.
+        fixture.changes_until_settled(&movies).await;
+
+        fs::rename(&movie, archive.join("Movie (2024)"))
+            .expect("a folder moved out of the library");
+
+        assert_eq!(
+            fixture.changes_until_settled(&movies).await,
+            [deleted(library_id, &movie)]
+        );
+    }
+}
+
+mod library_matching {
+    use super::*;
+
+    #[tokio::test]
+    async fn should_report_a_change_for_the_library_with_the_longest_folder_when_library_folders_overlap()
+     {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let special = fixture.folder("movies/special");
+        fixture.add_library(&movies);
+        let special_id = fixture.add_library(&special);
+        let path = special.join("Movie (2024).mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(special_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_a_change_for_the_enclosing_library_when_a_folder_only_shares_a_name_prefix_with_another_library()
+     {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let media = fixture.folder("media");
+        let film = fixture.folder("media/film");
+        let films = fixture.folder("media/films");
+        let media_id = fixture.add_library(&media);
+        fixture.add_library(&film);
+        let path = films.join("title.mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(media_id, &path)
+        );
+    }
+}
+
+mod library_set {
+    use super::*;
+
+    #[tokio::test]
+    async fn should_report_the_files_of_a_library_when_the_library_is_added_to_a_watched_set() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let shows = fixture.folder("shows");
+        fixture.add_library(&movies);
+        let shows_id = fixture.add_library(&shows);
+        let path = shows.join("Show (2024) - S01E01.mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(shows_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_stop_reporting_the_files_of_a_library_when_the_library_is_removed() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let shows = fixture.folder("shows");
+        let movies_id = fixture.add_library(&movies);
+        fixture.add_library(&shows);
+        fixture
+            .watcher
+            .remove_library(movies_id)
+            .expect("a removed library");
+
+        append(&movies.join("Movie (2024).mkv"));
+
+        assert_eq!(fixture.changes_until_settled(&shows).await, []);
+    }
+
+    #[tokio::test]
+    async fn should_report_the_files_of_a_nested_library_for_the_enclosing_library_when_the_nested_library_is_removed()
+     {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let special = fixture.folder("movies/special");
+        let movies_id = fixture.add_library(&movies);
+        let special_id = fixture.add_library(&special);
+        fixture
+            .watcher
+            .remove_library(special_id)
+            .expect("a removed library");
+        let path = special.join("Movie (2024).mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(movies_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_keep_reporting_a_nested_library_when_the_enclosing_library_is_removed() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let special = fixture.folder("movies/special");
+        let movies_id = fixture.add_library(&movies);
+        let special_id = fixture.add_library(&special);
+        fixture
+            .watcher
+            .remove_library(movies_id)
+            .expect("a removed library");
+        let path = special.join("Movie (2024).mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(special_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_keep_reporting_the_watched_libraries_when_an_unknown_library_is_removed() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let movies_id = fixture.add_library(&movies);
+        fixture
+            .watcher
+            .remove_library(Uuid::new_v4())
+            .expect("an ignored removal");
+        let path = movies.join("Movie (2024).mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(movies_id, &path)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_keep_reporting_the_watched_libraries_when_a_library_folder_cannot_be_watched() {
+        let mut fixture = Fixture::start(SHORT_STABILIZATION_PERIOD);
+        let movies = fixture.folder("movies");
+        let movies_id = fixture.add_library(&movies);
+        fixture
+            .watcher
+            .add_library(Library {
+                id: Uuid::new_v4(),
+                folder: fixture.root.join("missing"),
+            })
+            .expect_err("a missing folder cannot be watched");
+        let path = movies.join("Movie (2024).mkv");
+
+        append(&path);
+
+        assert_eq!(
+            fixture.next_change_for(&path).await,
+            changed(movies_id, &path)
+        );
+    }
+}
+
+mod shutdown {
+    use super::*;
+
+    #[tokio::test]
+    async fn should_end_the_change_stream_without_reporting_a_pending_change_when_the_watcher_shuts_down()
+     {
+        let mut fixture = Fixture::start(Duration::from_secs(60));
+        let movies = fixture.folder("movies");
+        fixture.add_library(&movies);
+        append(&movies.join("Movie (2024).mkv"));
+        let Fixture {
+            watcher,
+            mut changes,
+            ..
+        } = fixture;
+
+        watcher.shutdown();
+
+        assert_eq!(
+            timeout(HANG_GUARD, changes.recv())
+                .await
+                .expect("an ended change stream within the hang guard"),
+            None
+        );
+    }
+}
