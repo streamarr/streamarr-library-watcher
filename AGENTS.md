@@ -5,7 +5,11 @@
 - `cargo test` runs every test. `cargo test <name>` runs the tests whose names contain `<name>`.
 - `cargo fmt` formats the code. Format before committing. CI runs `cargo fmt --check`.
 - `cargo clippy --all-targets -- -D warnings` lints the code. CI fails on any Clippy warning.
-- CI runs on Linux, where `notify` uses inotify. On macOS, `notify` uses FSEvents, so a local run does not prove Linux behavior. `docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN=<pinned version> -v "$PWD":/src:ro -w /src rust:<pinned version> cargo test` runs the tests on Linux. The command runs as your own user, because root reads every file and the test of an unreadable file then fails.
+- CI runs on Linux, where `notify` uses inotify. On macOS, `notify` uses FSEvents, so a local run does not prove Linux behavior. The following commands run the tests on Linux with the pinned toolchain. The container runs as your own user, because root reads every file and the test of an unreadable file then fails.
+  ```sh
+  toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+  docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN="$toolchain" -v "$PWD":/src:ro -w /src "rust:$toolchain" cargo test
+  ```
 - [Java watcher test mapping](docs/java-watcher-test-mapping.md) maps each test of the Java code that watched library folders to a Rust test, a server test or no counterpart. Keep the mapping current when a mapped Rust test changes its name.
 
 ## Engineering Philosophy
