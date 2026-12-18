@@ -282,9 +282,13 @@ mod file_changes {
         fixture.add_library(&movies);
         let path = movies.join("Movie (2024).mkv");
 
-        let last_write = keep_changing(&path, LONG_STABILIZATION_PERIOD * 2)
-            .await
-            .expect("a finished copy");
+        let copy = keep_changing(&path, LONG_STABILIZATION_PERIOD * 2);
+        let last_write = tokio::select! {
+            last_write = copy => last_write.expect("a finished copy"),
+            change = fixture.next_change_for(&path) => {
+                panic!("{change:?} arrived while the file was still changing")
+            }
+        };
         fixture.next_change_for(&path).await;
 
         assert!(
