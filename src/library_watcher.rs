@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use notify_debouncer_mini::notify::{self, EventKindMask, RecursiveMode};
 use notify_debouncer_mini::{
@@ -12,7 +13,6 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::Settings;
 use crate::new_folders::{self, NewFolderWatcher, Removals};
 
 /// A library whose folder the library watcher watches.
@@ -50,13 +50,15 @@ pub struct LibraryWatcher {
 impl LibraryWatcher {
     /// Starts a library watcher that watches no library yet.
     ///
-    /// The returned stream reports each change until the library watcher shuts down.
+    /// The library watcher reports a path once no event for the path arrives within
+    /// `stabilization_period`. The returned stream reports each change until the library watcher
+    /// shuts down.
     ///
     /// # Errors
     ///
     /// Returns an error when the operating system refuses to start a watch.
     pub fn start(
-        settings: &Settings,
+        stabilization_period: Duration,
     ) -> Result<(Self, UnboundedReceiver<FileChange>), notify::Error> {
         let (changes, receiver) = mpsc::unbounded_channel();
         let folders = LibraryFolders::default();
@@ -74,7 +76,7 @@ impl LibraryWatcher {
             .with_event_kinds(EventKindMask::CORE)
             .with_follow_symlinks(false);
         let config = Config::default()
-            .with_timeout(settings.stabilization_period)
+            .with_timeout(stabilization_period)
             .with_notify_config(notify_config);
         let debouncer =
             new_folders::recording_removals_in(&removals, || new_debouncer_opt(config, reporter))?;

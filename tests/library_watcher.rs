@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
-use streamarr_library_watcher::{Change, FileChange, Library, LibraryWatcher, Settings};
+use streamarr_library_watcher::{Change, FileChange, Library, LibraryWatcher};
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
@@ -34,10 +34,8 @@ impl Fixture {
             .path()
             .canonicalize()
             .expect("a canonical temporary folder");
-        let (watcher, changes) = LibraryWatcher::start(&Settings {
-            stabilization_period,
-        })
-        .expect("a started library watcher");
+        let (watcher, changes) =
+            LibraryWatcher::start(stabilization_period).expect("a started library watcher");
 
         Self {
             watcher,
