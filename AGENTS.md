@@ -10,7 +10,7 @@
   toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
   docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN="$toolchain" -v "$PWD":/src:ro -w /src "rust:$toolchain" cargo test
   ```
-- `cargo llvm-cov --lcov --output-path lcov.info` measures test coverage. The CI job `Sonar` sends the report to SonarCloud and fails when the quality gate fails.
+- `cargo llvm-cov --lcov --output-path lcov.info` measures test coverage. Install the tools once with `cargo install cargo-llvm-cov --locked` and `rustup component add llvm-tools`. The CI job `Sonar` sends the report to SonarCloud and fails when the quality gate fails.
 - [Java watcher test mapping](docs/java-watcher-test-mapping.md) maps each test of the Java code that watched library folders to a Rust test, a server test or no counterpart. Keep the mapping current when a mapped Rust test changes its name.
 
 ## Engineering Philosophy
