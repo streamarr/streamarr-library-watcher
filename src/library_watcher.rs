@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::new_folders::{self, NewFolderWatcher, Removals};
 
 /// A library whose folder the library watcher watches.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct Library {
     pub id: Uuid,
     pub folder: PathBuf,
