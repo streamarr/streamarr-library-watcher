@@ -20,6 +20,8 @@ The port succeeds when every mapped test passes.
 
 Rust test names below are relative to their file.
 Tests in `tests/library_watcher.rs` drive the public `LibraryWatcher` with real files and folders.
+Tests in `tests/nats.rs` run the whole library watcher against NATS in Testcontainers. A fake answers for the server instances, and each test reads the reported changes from the JetStream work queue.
+A name without a file belongs to `tests/library_watcher.rs`.
 `src/library_watcher.rs` holds the one unit test that the public API cannot reach.
 
 ## `DirectoryWatchingServiceTest` (16)
@@ -37,11 +39,11 @@ Tests in `tests/library_watcher.rs` drive the public `LibraryWatcher` with real 
 | `shouldRestartWatcherWithRemainingDirectories` | Rust | `library_set::should_keep_reporting_a_nested_library_when_the_enclosing_library_is_removed` |
 | `shouldHandleStopWatchingWhenWatcherIsNull` | No counterpart | The Java service held a null watcher until the first folder arrived. The Rust `LibraryWatcher` exists only once started. |
 | `shouldCloseWatcherAndShutdownProcessor` | Rust | `shutdown::should_end_the_change_stream_without_reporting_a_pending_change_when_the_watcher_shuts_down` |
-| `shouldStopWatchingDirectoryOnLibraryRemovedEvent` | Rust | `library_set::should_stop_reporting_the_files_of_a_library_when_the_library_is_removed` |
+| `shouldStopWatchingDirectoryOnLibraryRemovedEvent` | Rust | `library_list::should_stop_watching_a_library_when_a_library_event_removes_the_library` in `tests/nats.rs` |
 | `shouldReturnImmediatelyWhenAsyncWatchingIsTriggered` | No counterpart | Spring called the Java service from a transaction listener, which must not block. The library watcher has no Spring caller. |
 | `shouldNotBlockCallingThreadWhenInitializingWithExistingLibraries` | No counterpart | Spring initialized the Java service on its startup thread, which must not block. The library watcher has no Spring caller. |
-| `shouldNotPropagateExceptionWhenAsyncWatcherSetupFails` | Rust | `library_set::should_keep_reporting_the_watched_libraries_when_a_library_folder_cannot_be_watched`. The Rust caller gets the setup error from `add_library` directly. The log line that the Java test checked came from the Spring callback for an added library, which exists only in Java. |
-| `shouldNotPropagateExceptionWhenSetupFailsOnInitialization` | Rust | `library_set::should_keep_reporting_the_watched_libraries_when_a_library_folder_cannot_be_watched`. The Rust caller gets the setup error from `add_library` directly. The log line that the Java test checked came from the Spring startup callback, which exists only in Java. |
+| `shouldNotPropagateExceptionWhenAsyncWatcherSetupFails` | Rust | `library_list::should_watch_the_other_listed_libraries_when_a_listed_folder_cannot_be_watched` in `tests/nats.rs`. A library event makes the library watcher request the library list, and the library watcher applies every list the same way. |
+| `shouldNotPropagateExceptionWhenSetupFailsOnInitialization` | Rust | `library_list::should_watch_the_other_listed_libraries_when_a_listed_folder_cannot_be_watched` in `tests/nats.rs`. The library watcher cannot watch one folder of the list that it requests at startup. |
 
 ## `FileEventProcessorTest` (28)
 
@@ -49,7 +51,7 @@ Tests in `tests/library_watcher.rs` drive the public `LibraryWatcher` with real 
 | --- | --- | --- |
 | `shouldRecoverAProbeRequestWhenSnapshotReadingFailsWithoutAnotherFileEvent` | Server | When recording the probe request fails, the server leaves the message unacknowledged. JetStream delivers the message again, and the server then records the probe request. |
 | `shouldWaitLongerBeforeEachRetryWhenProbeRequestsKeepFailing` | No counterpart | The Java retry loop backed off inside the process. JetStream redelivers an unacknowledged message after the acknowledgment wait that NATS sets by default. |
-| `shouldDelayTheProbeRequestWhenTheFileIsStillChanging` | Rust | `file_changes::should_report_a_file_only_after_the_file_stops_changing` |
+| `shouldDelayTheProbeRequestWhenTheFileIsStillChanging` | Rust | `publishing::should_publish_a_new_file_only_after_the_file_stops_changing` in `tests/nats.rs` |
 | `shouldRequestProbesForOtherFilesWhenOneFileIsStillChanging` | Rust | `file_changes::should_report_a_settled_file_when_another_file_is_still_changing` writes the first chunk of the copy before the settled file and keeps the copy going until the settled file is reported. |
 | `shouldCancelAPendingProbeRequestWhenItsWatcherWorkIsCancelled` (deletion, reset, shutdown) | No counterpart | The three cases stop the Java retry loop. JetStream redelivery replaces the retry loop. The stream keeps only the newest message per path, so a reported deletion replaces a pending change. |
 | `shouldAcceptALaterFileEventWhenProcessingFailsForANonRetryableReason` | Server | After the server rejects a reported change for a reason that a retry cannot fix, the server processes a later change for the same path. |
@@ -57,7 +59,7 @@ Tests in `tests/library_watcher.rs` drive the public `LibraryWatcher` with real 
 | `shouldNotThrowWhenOverflowEventReceived` | Rust | `library_watcher::tests::should_warn_when_the_event_buffer_overflows` in `src/library_watcher.rs` |
 | `shouldNotProcessFileWhenExtensionIsUnsupported` | Server | The server ignores a reported change to `readme.txt` and creates no media file. |
 | `shouldProcessFileWhenStable` | Server | For a reported change to a media file, the server creates the media file and records its probe request. |
-| `shouldNotProcessFileWhenUnstable` | Rust | `file_changes::should_report_a_file_only_after_the_file_stops_changing` |
+| `shouldNotProcessFileWhenUnstable` | Rust | `publishing::should_publish_a_modified_file_only_after_the_file_stops_changing` in `tests/nats.rs` |
 | `shouldDeduplicateWhenMultipleEventsForSamePath` | Rust | `file_changes::should_report_a_file_once_when_the_file_changes_several_times_before_it_stops_changing` |
 | `shouldSkipStabilityCheckWhenNoLibraryMatchesPath` | Rust | `library_set::should_report_nothing_for_a_pending_change_when_its_library_is_removed` writes under the library folder and removes the library before the change settles. |
 | `shouldResolveToLongestMatchWhenLibraryPathsOverlap` | Rust | `library_matching::should_report_a_change_for_the_library_with_the_longest_folder_when_library_folders_overlap` |
@@ -73,7 +75,7 @@ Tests in `tests/library_watcher.rs` drive the public `LibraryWatcher` with real 
 | `shouldSkipStabilityCheckWhenPathIsDirectory` | Rust | `folders::should_report_the_files_of_a_new_folder_and_not_the_folder_when_the_folder_appears` |
 | `shouldAnnounceASubtitleFileOnceItIsStableWhenTheWatcherReportsIt` (create, modify) | Server | For a reported change to a subtitle file, the server announces the subtitle file, creates no media file and records no probe request. |
 | `shouldAnnounceASubtitleFileAtOnceWhenTheWatcherReportsItDeleted` | Server | For a reported deletion of a subtitle file, the server announces the subtitle file. |
-| `shouldAnnounceNothingWhenASubtitleFileNeverStabilizes` | Rust | `file_changes::should_report_a_file_only_after_the_file_stops_changing` |
+| `shouldAnnounceNothingWhenASubtitleFileNeverStabilizes` | Rust | `publishing::should_publish_a_new_file_only_after_the_file_stops_changing` in `tests/nats.rs` |
 | `shouldAnnounceNoSubtitleFileWhenTheWatcherReportsAMediaFileDeleted` | Server | For a reported deletion of a media file, the server announces no subtitle file. |
 
 ## `PollingFileStabilityCheckerTest` (8)
@@ -93,7 +95,7 @@ Tests in `tests/library_watcher.rs` drive the public `LibraryWatcher` with real 
 
 | Java test | Outcome | Counterpart |
 | --- | --- | --- |
-| `shouldStartDirectoryWatchingWhenLibraryEventIsReceived` | Rust | `library_set::should_report_the_files_of_a_library_when_the_library_is_added_to_a_watched_set` |
+| `shouldStartDirectoryWatchingWhenLibraryEventIsReceived` | Rust | `library_list::should_watch_a_library_when_a_library_event_adds_the_library` in `tests/nats.rs` |
 
 ## Integration tests that build the Java watcher
 

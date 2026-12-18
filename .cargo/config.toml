@@ -1,0 +1,5 @@
+[registries.buf]
+index = "sparse+https://buf.build/gen/cargo/"
+# The BSR's index says it requires credentials, but it serves crates of public modules to a request
+# with an empty token, and an empty token needs no account.
+credential-provider = ["cargo:token-from-stdout", "true"]

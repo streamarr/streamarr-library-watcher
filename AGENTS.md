@@ -5,10 +5,10 @@
 - `cargo test` runs every test. `cargo test <name>` runs the tests whose names contain `<name>`.
 - `cargo fmt` formats the code. Format before committing. CI runs `cargo fmt --check`.
 - `cargo clippy --all-targets -- -D warnings` lints the code. CI fails on any Clippy warning.
-- CI runs on Linux, where `notify` uses inotify. On macOS, `notify` uses FSEvents, so a local run does not prove Linux behavior. The following commands run the tests on Linux with the pinned toolchain. The container runs as your own user. Root can read a file without permission, so the test of an unreadable file would then pass without checking the permission error.
+- CI runs on Linux, where `notify` uses inotify. On macOS, `notify` uses FSEvents, so a local run does not prove Linux behavior. The following commands run the tests on Linux with the pinned toolchain. The container runs as your own user. Root can read a file without permission, so the test of an unreadable file would then pass without checking the permission error. The tests in `tests/nats.rs` start NATS through the Docker socket. With Docker Desktop, group 0 owns the socket inside the container, and the NATS container publishes its port on `host.docker.internal`.
   ```sh
   toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-  docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN="$toolchain" -v "$PWD":/src:ro -w /src "rust:$toolchain" cargo test
+  docker run --rm -u "$(id -u):$(id -g)" --group-add 0 -v /var/run/docker.sock:/var/run/docker.sock -e TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN="$toolchain" -v "$PWD":/src:ro -w /src "rust:$toolchain" cargo test
   ```
 - `cargo llvm-cov --lcov --output-path lcov.info` measures test coverage. Install the tools once with `cargo install cargo-llvm-cov --locked` and `rustup component add llvm-tools`. The CI job `Sonar` sends the report to SonarCloud and fails when the quality gate fails.
 - [Java watcher test mapping](docs/java-watcher-test-mapping.md) maps each test of the Java code that watched library folders to a Rust test, a server test or no counterpart. Keep the mapping current when a mapped Rust test changes its name.
