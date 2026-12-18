@@ -6,6 +6,7 @@ rust-version = "1.100"
 publish = false
 
 [dependencies]
+async-nats = { version = "0.53.0", default-features = false, features = ["jetstream", "ring"] }
 notify-debouncer-mini = "0.8.0"
 tokio = { version = "1.54.2", features = ["sync"] }
 tracing = "0.1.45"

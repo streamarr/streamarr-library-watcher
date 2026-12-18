@@ -1,14 +1,19 @@
 use std::fmt;
 use std::time::Duration;
 
+use async_nats::ServerAddr;
+
 const STABILIZATION_PERIOD: &str = "LIBRARY_WATCHER_STABILIZATION_PERIOD";
 const DEFAULT_STABILIZATION_PERIOD: Duration = Duration::from_secs(30);
+const NATS_URL: &str = "NATS_URL";
 
 /// The library watcher's configuration, read once at startup.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Settings {
     /// How long a path must go without an event before the library watcher reports the path.
     pub stabilization_period: Duration,
+    /// The NATS server that carries the library list, the library events and the file changes.
+    pub nats_url: ServerAddr,
 }
 
 impl Settings {
@@ -16,8 +21,9 @@ impl Settings {
     ///
     /// # Errors
     ///
-    /// Returns an error that names the variable when a variable holds anything but a whole number
-    /// of seconds from 1 to 2147483647.
+    /// Returns an error that names the variable when `NATS_URL` holds no NATS URL, or when
+    /// `LIBRARY_WATCHER_STABILIZATION_PERIOD` holds anything but a whole number of seconds from 1
+    /// to 2147483647.
     pub fn from_env() -> Result<Self, SettingsError> {
         Self::from_lookup(|name| {
             std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
@@ -33,34 +39,50 @@ impl Settings {
                 _ => {
                     return Err(SettingsError {
                         variable: STABILIZATION_PERIOD,
-                        value,
+                        value: Some(value),
+                        expected: "a whole number of seconds from 1 to 2147483647",
                     });
                 }
             },
         };
+        let value = lookup(NATS_URL);
+        let Some(nats_url) = value
+            .as_deref()
+            .and_then(|url| url.parse::<ServerAddr>().ok())
+            .filter(|address| !address.host().is_empty())
+        else {
+            return Err(SettingsError {
+                variable: NATS_URL,
+                value,
+                expected: "the URL of the NATS server, such as nats://nats:4222",
+            });
+        };
 
         Ok(Self {
             stabilization_period,
+            nats_url,
         })
     }
 }
 
-/// A setting holds a value that the library watcher cannot use.
+/// A setting is missing or holds a value that the library watcher cannot use.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SettingsError {
     variable: &'static str,
-    value: String,
+    value: Option<String>,
+    expected: &'static str,
 }
 
 impl fmt::Display for SettingsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} must be a whole number of seconds from 1 to {}, not {:?}",
-            self.variable,
-            i32::MAX,
-            self.value
-        )
+        match &self.value {
+            Some(value) => write!(
+                formatter,
+                "{} must be {}, not {value:?}",
+                self.variable, self.expected
+            ),
+            None => write!(formatter, "{} must be {}", self.variable, self.expected),
+        }
     }
 }
 
@@ -70,11 +92,22 @@ impl std::error::Error for SettingsError {}
 mod tests {
     use super::*;
 
-    fn settings_with(value: Option<&str>) -> Result<Settings, SettingsError> {
+    const NATS: &str = "nats://nats:4222";
+
+    fn settings_from(variables: &[(&str, &str)]) -> Result<Settings, SettingsError> {
         Settings::from_lookup(|name| {
-            assert_eq!(name, STABILIZATION_PERIOD);
-            value.map(str::to_owned)
+            variables
+                .iter()
+                .find(|(variable, _)| *variable == name)
+                .map(|(_, value)| (*value).to_owned())
         })
+    }
+
+    fn settings_with(stabilization_period: Option<&str>) -> Result<Settings, SettingsError> {
+        match stabilization_period {
+            None => settings_from(&[(NATS_URL, NATS)]),
+            Some(value) => settings_from(&[(NATS_URL, NATS), (STABILIZATION_PERIOD, value)]),
+        }
     }
 
     #[test]
@@ -130,5 +163,34 @@ mod tests {
             error.to_string().contains(STABILIZATION_PERIOD),
             "{error} must name {STABILIZATION_PERIOD}"
         );
+    }
+
+    #[test]
+    fn should_connect_to_the_configured_nats_server_when_nats_url_holds_a_nats_url() {
+        let settings = settings_from(&[(NATS_URL, NATS)]).unwrap();
+
+        assert_eq!(settings.nats_url, NATS.parse().unwrap());
+    }
+
+    #[test]
+    fn should_refuse_to_start_when_nats_url_is_unset() {
+        let error = settings_from(&[]).unwrap_err();
+
+        assert!(
+            error.to_string().contains(NATS_URL),
+            "{error} must name {NATS_URL}"
+        );
+    }
+
+    #[test]
+    fn should_reject_nats_url_when_the_value_is_not_a_nats_url() {
+        for value in ["http://nats:4222", "nats://nats:port", "nats://:4222", ""] {
+            let error = settings_from(&[(NATS_URL, value)]).unwrap_err();
+
+            assert!(
+                error.to_string().contains(NATS_URL),
+                "{error} must name {NATS_URL} for {value:?}"
+            );
+        }
     }
 }
