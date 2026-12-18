@@ -55,3 +55,38 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run the tests
         run: cargo test --locked
+
+  sonar:
+    name: Sonar
+    # Fork and Dependabot pull requests cannot read secrets. SonarCloud analyzes their code once the
+    # code reaches main.
+    if: >-
+      (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.actor != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # SonarCloud finds new code from the full history, which a shallow clone hides.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain with the LLVM tools
+        run: |
+          rustup toolchain install
+          rustup component add llvm-tools
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-llvm-cov
+      - name: Measure test coverage
+        run: cargo llvm-cov --locked --lcov --output-path lcov.info
+      - name: Analyze coverage and require the SonarCloud quality gate
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.ORG_SONAR_TOKEN }}
