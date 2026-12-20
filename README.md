@@ -1,35 +1,94 @@
-# streamarr-library-watcher
-Watches Streamarr library folders and reports file changes to the server over NATS
+<p align="center">
 
-## Settings
+<br />
 
-The library watcher reads its settings from environment variables at startup. It refuses to start when a variable holds a value that it cannot use, and the message names the variable.
+<img src="./docs/assets/streamarr-logo.svg" width="425" alt="Streamarr logo">
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `NATS_URL` | none | The NATS server that the server instances use, such as `nats://nats:4222`. |
-| `LIBRARY_WATCHER_STABILIZATION_PERIOD` | `30` | The seconds that a path must go without a change before the library watcher reports the path. |
+<br />
+<br />
+<br />
 
-The library watcher needs the library folders mounted read-only at the paths that the server uses.
+<a href="LICENSE">
+<img alt="GPL 3.0 License" src="https://img.shields.io/badge/license-GPL--3.0-orange.svg"/>
+</a>
 
-## Container image
+<a href="https://github.com/streamarr/streamarr-server/commit/0d33b22cf3dbb7efef179d48c1d9163698a5062e">
+<img alt="Streamarr since 2022" src="https://img.shields.io/badge/since-2022-blue"/>
+</a>
 
-Each push to `main` publishes the image `streamarr/streamarr-library-watcher:sha-<revision>` on Docker Hub. Each published release publishes `streamarr/streamarr-library-watcher:<version>`, and moves `latest` when the release is the newest. Each image holds `linux/amd64` and `linux/arm64`.
+<a href="https://sonarcloud.io/summary/new_code?id=streamarr_streamarr-library-watcher">
+<img alt="Code Coverage" src="https://sonarcloud.io/api/project_badges/measure?project=streamarr_streamarr-library-watcher&metric=coverage"/>
+</a>
 
-A `/deploy-preview` comment from someone with write access publishes the head of an open pull request from a branch of this repository as `streamarr/streamarr-library-watcher:pr-<number>`, for `linux/amd64` only. Closing the pull request deletes that tag.
+<a href="https://sonarcloud.io/summary/new_code?id=streamarr_streamarr-library-watcher">
+<img alt="Security Rating" src="https://sonarcloud.io/api/project_badges/measure?project=streamarr_streamarr-library-watcher&metric=security_rating"/>
+</a>
 
-The image runs as user and group `65532`, never as root. That user needs to read every library folder. Mount the media library read-only at the path that the server uses, so the reported paths match the server's paths. The server's Compose file mounts the media library at `/media`.
+</p>
 
-The container must join the Docker network where NATS runs, so `nats` resolves to the NATS service:
+# Streamarr Library Watcher
+
+Streamarr Library Watcher tells [Streamarr](https://github.com/streamarr/streamarr-server) when you add, change, or delete files in your library folders. The server decides which changes should update your library.
+
+## Getting Started
+
+Run one library watcher per Streamarr deployment. The library watcher needs access to the same NATS server and media files as the Streamarr server.
+
+The example below assumes a Docker Compose service named `nats` with JetStream enabled. Before you start the container, adjust the network and media paths.
+
+- Replace `streamarr_default` with the network that NATS uses. Run `docker network ls` to find the network, usually `<project>_default`.
+- Replace `/srv/media` with your media folder on the host. Mount the folder read-only at the same path the server uses inside its container, such as `/media`.
 
 ```sh
 docker run --name streamarr-library-watcher \
-  --network "$COMPOSE_NETWORK" \
+  --network streamarr_default \
   -e NATS_URL=nats://nats:4222 \
-  -v /path/to/media:/media:ro \
+  -v /srv/media:/media:ro \
   streamarr/streamarr-library-watcher:latest
 ```
 
-Set `COMPOSE_NETWORK` to the network of the Compose project that runs NATS. Compose names that network `<project>_default`. The project name defaults to the name of the folder that holds `docker-compose.yml`. `docker network ls` lists the networks.
+The library watcher runs as user and group `65532` and needs read access to every library folder.
 
-SIGTERM stops the library watcher and its retries. The library watcher keeps pending changes only in memory, so it drops each change that JetStream has not acknowledged. A scan picks up those changes.
+## Settings
+
+The library watcher reads environment variables at startup. If a setting is invalid, the library watcher exits and names the variable in the error message.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `NATS_URL` | Required | URL of the NATS server that Streamarr uses, such as `nats://nats:4222`. |
+| `LIBRARY_WATCHER_STABILIZATION_PERIOD` | `30` | How long a path must stay unchanged before the library watcher reports the change, in whole seconds from 1 to 2147483647. |
+
+## Architecture
+
+The library watcher runs as a separate Rust service. The server sends the list of library folders over NATS. The library watcher reports changed and deleted paths through NATS JetStream.
+
+For example, when you copy a folder into your library, the library watcher reports each file inside the folder. When you delete the folder, the library watcher reports the folder path once. The server treats every file under that path as deleted.
+
+On `SIGTERM`, the library watcher stops watching folders and retrying reports. Pending changes live only in memory. The library watcher drops any changes that JetStream has yet to acknowledge. The next library scan picks up those changes.
+
+[ADR 0121](https://github.com/streamarr/streamarr-adr/blob/main/adr/0121-a-separate-rust-library-watcher-reports-changed-and-deleted-paths-and-the-server-decides-which-changes-matter.adoc) explains how the library watcher and server divide the work.
+
+## Container Images
+
+[Docker Hub](https://hub.docker.com/r/streamarr/streamarr-library-watcher) hosts the `streamarr/streamarr-library-watcher` image.
+
+| Tag | When the tag updates | Platforms |
+| --- | --- | --- |
+| `latest` | The project publishes its newest release. | Linux amd64 and arm64 |
+| `<version>` | The project publishes that release. | Linux amd64 and arm64 |
+| `sha-<revision>` | A push lands on `main`. | Linux amd64 and arm64 |
+| `pr-<number>` | A contributor requests a preview. | Linux amd64 |
+
+If you have write access, comment `/deploy-preview` on an open pull request to build the latest commit. The branch must belong to this repository. Closing the pull request removes the tag.
+
+## Contributing
+
+Install Rust with rustup and start Docker for the NATS integration tests. The repository pins the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml).
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+CI runs the tests on Linux, where the library watcher uses inotify. See [AGENTS.md](AGENTS.md) for instructions on running the Linux tests and testing the container image.
