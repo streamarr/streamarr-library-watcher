@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Stands in for the Docker CLI in a job of a workflow. Rejects every option that it does not model,
+# as the real CLI rejects a misspelled option. Keeps the one image that the job builds in
+# RUNNER_TEMP: the name, the platforms, the copied commit and, as the rest of the file, the label.
+#
+# NATIVE_PLATFORM is the platform of the runner. BUILT_PLATFORM and BUILT_REVISION replace the
+# platform and the revision label that the build gives the image. With LOST_ARCHIVE, a save succeeds
+# without an archive.
+set -euo pipefail
+
+built="$RUNNER_TEMP/built-image"
+
+fail() {
+  echo "docker: $*" >&2
+  exit 125
+}
+
+build() {
+  # Docker's containerd image store keeps the provenance attestation that a build adds by default,
+  # and lists the attestation as the platform unknown/unknown.
+  local name='' platform=$NATIVE_PLATFORM attestation=',unknown/unknown' contexts=() argument declared revision
+  while (($#)); do
+    case "$1" in
+      --tag) name=$2; shift ;;
+      --platform=*) platform=${1#*=} ;;
+      --build-arg)
+        [[ "$2" == REVISION=* ]] || fail "the Dockerfile declares no build argument $2"
+        argument=${2#REVISION=}
+        shift
+        ;;
+      --provenance=false) attestation='' ;;
+      --sbom=false) ;;
+      -*) fail "unknown flag: $1" ;;
+      *) contexts+=("$1") ;;
+    esac
+    shift
+  done
+  [[ ${#contexts[@]} == 1 && -f "${contexts[0]}/Dockerfile" ]] || fail 'requires one folder with a Dockerfile'
+  # An argument reaches the label only when the same stage declares the argument before the label.
+  declared=$(awk '/^FROM / { found = "" } /^ARG REVISION=/ { found = $2 }
+    /org\.opencontainers\.image\.revision=/ { print found; exit }' "${contexts[0]}/Dockerfile")
+  revision=${argument-${declared#REVISION=}}
+  [[ -n "$declared" ]] || revision=''
+  grep -qF "org.opencontainers.image.revision=\"\${REVISION}\"" "${contexts[0]}/Dockerfile" || revision=''
+  printf '%s\n%s\n%s\n%s' "$name" "${BUILT_PLATFORM-$platform}$attestation" \
+    "$(git -C "${contexts[0]}" rev-parse HEAD)" "${BUILT_REVISION-$revision}" > "$built"
+}
+
+require_built() {
+  [[ -f "$built" && "$(sed -n 1p "$built")" == "$1" ]] || fail "no such image: $1"
+}
+
+inspect() {
+  if (($# == 1)); then
+    require_built "$1"
+    return
+  fi
+  [[ "$1" == --format && $# == 3 ]] || fail "unknown inspection: $*"
+  require_built "$3"
+  local platform label output=$2 field='{{index .Config.Labels "org.opencontainers.image.revision"}}'
+  platform=$(sed -n '2s/,.*//;2p' "$built")
+  # The final dot keeps the line feeds at the end of the label, which a substitution removes.
+  label=$(tail -n +4 "$built"; printf .)
+  output=${output//'{{.Os}}'/${platform%/*}}
+  output=${output//'{{.Architecture}}'/${platform#*/}}
+  [[ "${output//"$field"/}" != *'{{'* ]] || fail "unknown template: $2"
+  # The quotes keep an ampersand of the label, which newer versions of Bash replace.
+  output=${output//"$field"/"${label%.}"}
+  printf '%s\n' "$output"
+}
+
+save() {
+  [[ "$1" == --output && $# == 3 ]] || fail "unknown save: $*"
+  require_built "$3"
+  [[ -n "${LOST_ARCHIVE-}" ]] || cp "$built" "$2"
+}
+
+case "$1 ${2-}" in
+  build\ *) shift; build "$@" ;;
+  'image inspect') shift 2; inspect "$@" ;;
+  'image save') shift 2; save "$@" ;;
+  *) fail "unknown command: $*" ;;
+esac

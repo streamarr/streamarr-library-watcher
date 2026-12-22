@@ -79,11 +79,30 @@ On `SIGTERM`, the library watcher stops watching folders and retrying reports. P
 | `sha-<revision>` | A push lands on `main`. | Linux amd64 and arm64 |
 | `pr-<number>` | A contributor requests a preview. | Linux amd64 |
 
-If you have write access, comment `/deploy-preview` on an open pull request to build the latest commit. The branch must belong to this repository. Closing the pull request removes the tag.
+### Pull Request Previews
+
+To publish a preview image, comment `/deploy-preview` in lowercase, with no other text, on an open pull request. You need write access, and the branch must belong to this repository. Pull requests from forks have no previews.
+
+The [Preview Image workflow](.github/workflows/preview.yml) builds the newest commit of the pull request and pushes `pr-<number>`. The workflow then comments with the commit and the `docker pull` command. A build that takes longer than 30 minutes fails.
+
+- Preview only code that you trust, because the build runs the code of the pull request.
+- Post a new comment for each preview. An edited comment starts nothing.
+- If the branch gets a new commit during the build, the workflow publishes nothing. Comment again to preview the new commit.
+- To retry a failed preview, select **Re-run all jobs**. The publisher accepts only an image from the same run attempt.
+
+When the pull request closes, [Preview Image Cleanup](.github/workflows/preview-cleanup.yml) signs in to Docker Hub and looks up `pr-<number>`. If Docker Hub answers that the tag does not exist (HTTP 404), the cleanup succeeds. If the tag exists, the cleanup deletes the tag. When Docker Hub refuses a request, the cleanup fails and the tag stays on Docker Hub:
+
+- **The sign-in fails**: check the Docker Hub user name and token.
+- **The lookup fails**: check that the token can read the repository.
+- **The deletion fails with HTTP 403**: check that the token can delete tags. The cleanup of another Streamarr repository has received this answer.
+
+The token must belong to a Docker Hub user. Docker Hub refuses the token of an organization with HTTP 403, whatever its permissions, because the cleanup uses an [older address](https://docs.docker.com/reference/api/hub/latest/) of the Docker Hub API. After you correct the token, re-run the cleanup.
+
+If the connection breaks during the deletion, the cleanup fails and the tag may already be gone. Re-run the cleanup to find out.
 
 ## Contributing
 
-Install Rust with rustup and start Docker for the NATS integration tests. The repository pins the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml).
+Install Rust with rustup and install `jq`, which the tests of the release validation use. Start Docker for the NATS integration tests. The repository pins the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
 cargo fmt --check
