@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Stands in for the Docker CLI in a job of a workflow. Keeps the one image that the job builds in
+# RUNNER_TEMP. BUILT_PLATFORM and BUILT_REVISION replace the platform and the revision label that
+# the build gives the image. A provenance attestation counts as the platform unknown/unknown, as in
+# Docker's own list of the platforms of an image.
+set -euo pipefail
+
+built="$RUNNER_TEMP/built-image"
+
+unsupported() {
+  echo "The fake Docker CLI does not support: docker $*" >&2
+  exit 64
+}
+
+build() {
+  local name='' revision='' context='' attestation=',unknown/unknown'
+  while (($#)); do
+    case "$1" in
+      --tag) name=$2; shift 2 ;;
+      --build-arg) revision=${2#REVISION=}; shift 2 ;;
+      --provenance=false) attestation=''; shift ;;
+      --*=*) shift ;;
+      -*) unsupported build "$@" ;;
+      *) context=$1; shift ;;
+    esac
+  done
+  {
+    echo "$name"
+    echo "${BUILT_PLATFORM-linux/amd64}$attestation"
+    echo "${BUILT_REVISION-$revision}"
+    git -C "$context" rev-parse HEAD
+  } > "$built"
+}
+
+require_built() {
+  [[ -f "$built" && "$(sed -n 1p "$built")" == "$1" ]] || { echo "No such image: $1" >&2; exit 1; }
+}
+
+inspect() {
+  if (($# == 1)); then
+    require_built "$1"
+    return
+  fi
+  [[ "$1" == --format && $# == 3 ]] || unsupported image inspect "$@"
+  require_built "$3"
+  local platform output=$2
+  platform=$(sed -n '2s/,.*//;2p' "$built")
+  output=${output//'{{.Os}}'/${platform%/*}}
+  output=${output//'{{.Architecture}}'/${platform#*/}}
+  output=${output//'{{index .Config.Labels "org.opencontainers.image.revision"}}'/$(sed -n 3p "$built")}
+  [[ "$output" != *'{{'* ]] || unsupported image inspect "$@"
+  echo "$output"
+}
+
+save() {
+  [[ "$1" == --output && $# == 3 ]] || unsupported image save "$@"
+  require_built "$3"
+  cp "$built" "$2"
+}
+
+case "$1 ${2-}" in
+  build\ *) shift; build "$@" ;;
+  'image inspect') shift 2; inspect "$@" ;;
+  'image save') shift 2; save "$@" ;;
+  *) unsupported "$@" ;;
+esac

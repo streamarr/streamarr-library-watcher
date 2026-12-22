@@ -11,6 +11,8 @@
   docker run --rm -u "$(id -u):$(id -g)" --group-add 0 -v /var/run/docker.sock:/var/run/docker.sock -e TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN="$toolchain" -v "$PWD":/src:ro -w /src "rust:$toolchain" cargo test
   ```
 - `docker build -t streamarr-library-watcher:local .` builds the container image. `LIBRARY_WATCHER_IMAGE=streamarr-library-watcher:local cargo test --test nats -- --ignored` runs the image test against that image. CI builds the image for amd64 and arm64 and runs the image test before it publishes the image.
+- `ci.yml`, `publish-release.yml`, `preview.yml` and `preview-cleanup.yml` make five calls to the image and preview workflows in [`streamarr/streamarr-workflows`](https://github.com/streamarr/streamarr-workflows). Keep the five calls at one full commit, followed by `# main`, so that Renovate proposes the next commit.
+- The preview build runs pull request code in the default branch's context. Give the build job no secrets, no write access, no cache and no action from the pull request.
 - `cargo llvm-cov --lcov --output-path lcov.info` measures test coverage. Install the tools once with `cargo install cargo-llvm-cov --locked` and `rustup component add llvm-tools`. The CI job `Sonar` sends the report to SonarCloud and fails when the quality gate fails.
 - [Java watcher test mapping](docs/java-watcher-test-mapping.md) maps each test of the Java code that watched library folders to a Rust test, a server test or no counterpart. Keep the mapping current when a mapped Rust test changes its name.
 
@@ -78,6 +80,7 @@ These rules apply to pull requests, issues, commit messages and documents.
 
 ## Testing
 - Test behavior through the public API. Tests in `tests/` start a `LibraryWatcher`, change real files and folders, and read the reported changes. A unit test inside a module is acceptable only where the public API cannot reach the behavior, such as a buffer overflow, or for pure parsing such as settings.
+- `tests/workflows.rs` reads the workflows and runs the steps of the preview build with real Git and the fake Docker CLI in `tests/fixtures/docker`.
 - Name each test `should_<expected behavior>_when_<condition>`. Group tests in modules named after the area they cover.
 - Each test has one reason to fail. A test must fail when the behavior it names breaks.
 - Observe outcomes, such as reported changes and returned values, not calls. Use fakes, never mocking crates.
