@@ -90,7 +90,7 @@ The [Preview Image workflow](.github/workflows/preview.yml) builds the newest co
 - If the branch gets a new commit during the build, the workflow publishes nothing. Comment again to preview the new commit.
 - To retry a failed preview, select **Re-run all jobs**. The publisher accepts only an image from the same run attempt.
 
-When the pull request closes, [Preview Image Cleanup](.github/workflows/preview-cleanup.yml) signs in to Docker Hub and looks up `pr-<number>`. If Docker Hub answers that the tag does not exist (HTTP 404), the cleanup succeeds. If the tag exists, the cleanup deletes the tag. Any other answer fails the cleanup and leaves the tag on Docker Hub:
+When the pull request closes, [Preview Image Cleanup](.github/workflows/preview-cleanup.yml) signs in to Docker Hub and looks up `pr-<number>`. If Docker Hub answers that the tag does not exist (HTTP 404), the cleanup succeeds. If the tag exists, the cleanup deletes the tag. When Docker Hub refuses a request, the cleanup fails and the tag stays on Docker Hub:
 
 - **The sign-in fails**: check the Docker Hub user name and token.
 - **The lookup fails**: check that the token can read the repository.
@@ -98,9 +98,11 @@ When the pull request closes, [Preview Image Cleanup](.github/workflows/preview-
 
 The token must belong to a Docker Hub user. Docker Hub refuses the token of an organization with HTTP 403, whatever its permissions, because the cleanup uses an [older address](https://docs.docker.com/reference/api/hub/latest/) of the Docker Hub API. After you correct the token, re-run the cleanup.
 
+If the connection breaks during the deletion, the cleanup fails and the tag may already be gone. Re-run the cleanup to find out.
+
 ## Contributing
 
-Install Rust with rustup and start Docker for the NATS integration tests. The repository pins the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml).
+Install Rust with rustup and install `jq`, which the tests of the release validation use. Start Docker for the NATS integration tests. The repository pins the Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml).
 
 ```sh
 cargo fmt --check
