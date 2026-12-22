@@ -90,9 +90,13 @@ The [Preview Image workflow](.github/workflows/preview.yml) builds the newest co
 - If the branch gets a new commit during the build, the workflow publishes nothing. Comment again to preview the new commit.
 - To retry a failed preview, select **Re-run all jobs**. The publisher accepts only an image from the same run attempt.
 
-When the pull request closes, [Preview Image Cleanup](.github/workflows/preview-cleanup.yml) deletes `pr-<number>`. The cleanup succeeds when the pull request has no preview.
+When the pull request closes, [Preview Image Cleanup](.github/workflows/preview-cleanup.yml) signs in to Docker Hub and looks up `pr-<number>`. If Docker Hub answers that the tag does not exist (HTTP 404), the cleanup succeeds. If the tag exists, the cleanup deletes the tag. Any other answer fails the cleanup and leaves the tag on Docker Hub:
 
-Deleting an existing preview requires a Docker Hub token with delete permission. Docker Hub has answered HTTP 403 to the cleanup of other Streamarr repositories. After such an answer the cleanup fails and the tag stays on Docker Hub. Give the token delete permission, then re-run the cleanup.
+- **The sign-in fails**: check the Docker Hub user name and token.
+- **The lookup fails**: check that the token can read the repository.
+- **The deletion fails with HTTP 403**: check that the token can delete tags. The cleanup of another Streamarr repository has received this answer.
+
+The token must belong to a Docker Hub user. Docker Hub refuses the token of an organization with HTTP 403, whatever its permissions, because the cleanup uses an [older address](https://docs.docker.com/reference/api/hub/latest/) of the Docker Hub API. After you correct the token, re-run the cleanup.
 
 ## Contributing
 
