@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const SHARED_WORKFLOWS: &str = "streamarr/streamarr-workflows/.github/workflows";
+const REPOSITORY: &str = "streamarr/streamarr-library-watcher";
 const AUTHORIZED_REVISION: &str = "${{ needs.authorize_preview.outputs.revision }}";
 
 /// The jobs that call a shared image or preview workflow: the caller, its job and the shared
@@ -73,6 +74,41 @@ fn git(folder: &Path, arguments: &[&str]) -> String {
         .to_owned()
 }
 
+/// The script of a step as the runner starts it, with the fake CLIs in front of the real ones.
+fn bash(script: &str, folder: &Path) -> Command {
+    assert!(
+        !script.is_empty() && !script.contains("${{"),
+        "the fixture cannot run {script:?}"
+    );
+    let path = std::env::var("PATH").expect("PATH");
+    let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut command = Command::new("bash");
+    command
+        .args(["-e", "-c", script])
+        .current_dir(folder)
+        .env("PATH", format!("{}:{path}", fakes.display()))
+        .env("GITHUB_REPOSITORY", REPOSITORY);
+    command
+}
+
+/// Refuses a step that the job can skip, and a step whose failure the job ignores.
+fn require_unconditional(step: &Value) {
+    assert!(
+        step["if"].is_null() && step["continue-on-error"].is_null(),
+        "the job can continue without {step}"
+    );
+}
+
+/// Refuses an input whose effect a fixture does not model.
+fn require_known(inputs: &Value, known: &[&str]) {
+    let inputs = inputs.as_object().expect("the inputs of an action");
+    let unknown: Vec<_> = inputs
+        .keys()
+        .filter(|name| !known.contains(&name.as_str()))
+        .collect();
+    assert!(unknown.is_empty(), "the fixture cannot model {unknown:?}");
+}
+
 fn docker_hub_secrets() -> Value {
     json!({
         "dockerhub-username": "${{ secrets.DOCKERHUB_USERNAME }}",
@@ -123,7 +159,7 @@ mod authorization {
     use super::*;
 
     #[test]
-    fn should_start_only_for_the_exact_command_of_a_trusted_commenter_when_a_comment_arrives() {
+    fn should_send_only_candidate_commands_to_the_authorization_when_a_comment_arrives() {
         let workflow = workflow("preview.yml");
         let condition: Vec<_> = text(&workflow["jobs"]["authorize_preview"]["if"])
             .split_whitespace()
@@ -157,21 +193,10 @@ mod authorization {
 mod build {
     use super::*;
 
-    const REPOSITORY: &str = "streamarr/streamarr-library-watcher";
     const OTHER_REVISION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     fn build_job() -> Value {
         workflow("preview.yml")["jobs"]["build_preview"].clone()
-    }
-
-    /// Refuses an input whose effect the fixture does not model.
-    fn require_known(inputs: &Value, known: &[&str]) {
-        let inputs = inputs.as_object().expect("the inputs of an action");
-        let unknown: Vec<_> = inputs
-            .keys()
-            .filter(|name| !known.contains(&name.as_str()))
-            .collect();
-        assert!(unknown.is_empty(), "the fixture cannot model {unknown:?}");
     }
 
     /// The image inside an uploaded archive. `source` is the commit that the build copied.
@@ -308,10 +333,7 @@ mod build {
             };
             let mut outcome = Outcome::default();
             for step in job["steps"].as_array().expect("the steps of the job") {
-                assert!(
-                    step["if"].is_null() && step["continue-on-error"].is_null(),
-                    "the job can continue without {step}"
-                );
+                require_unconditional(step);
                 let action = text(&step["uses"]).split('@').next().unwrap_or_default();
                 let passed = match action {
                     "actions/checkout" => self.check_out(&step["with"]),
@@ -379,29 +401,18 @@ mod build {
             platform: &str,
             outcome: &mut Outcome,
         ) -> bool {
-            let script = text(&step["run"]);
-            assert!(
-                !script.is_empty() && !script.contains("${{"),
-                "the fixture cannot run {step}"
-            );
             let workspace = self.workspace();
             let folder = if workspace.exists() {
                 workspace
             } else {
                 self.temp()
             };
-            let path = std::env::var("PATH").expect("PATH");
-            let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
             let variables = variables
                 .into_iter()
                 .filter_map(Value::as_object)
                 .flatten()
                 .map(|(name, value)| (name, self.resolve(value)));
-            let output = Command::new("bash")
-                .args(["-e", "-c", script])
-                .current_dir(folder)
-                .env("PATH", format!("{}:{path}", fakes.display()))
-                .env("GITHUB_REPOSITORY", REPOSITORY)
+            let output = bash(text(&step["run"]), &folder)
                 .env("GITHUB_RUN_ID", &self.run)
                 .env("GITHUB_RUN_ATTEMPT", &self.attempt)
                 .env("GITHUB_SHA", OTHER_REVISION)
@@ -491,7 +502,7 @@ mod build {
         let outcome = build.with_checkout_of(&newer).run();
 
         assert!(
-            outcome.checked_out && !outcome.built,
+            outcome.checked_out && !outcome.built && !outcome.succeeded,
             "the build ran the code of another commit: {outcome:?}"
         );
     }
@@ -681,7 +692,9 @@ mod release {
     use super::*;
 
     const TAG: &str = "v1.2.3";
+    const TOKEN: &str = "fixture-token";
 
+    #[derive(Clone, Copy, Debug)]
     enum Trigger {
         /// GitHub published the release.
         Published,
@@ -689,14 +702,66 @@ mod release {
         Retry,
     }
 
+    const TRIGGERS: [Trigger; 2] = [Trigger::Published, Trigger::Retry];
+
+    /// A repository with the release commit and a later commit on main.
+    struct Repository {
+        folder: TempDir,
+        released: String,
+        later: String,
+    }
+
+    impl Repository {
+        fn new(cargo_version: &str) -> Self {
+            let folder = TempDir::new().expect("a temporary folder");
+            let origin = folder.path().join("origin");
+            let scripts = Path::new(".github/scripts");
+            fs::create_dir_all(origin.join(scripts)).expect("a folder for the scripts");
+            fs::create_dir(origin.join("src")).expect("a folder for the sources");
+            for script in ["validate-release.sh", "cargo-version.sh"] {
+                let script = scripts.join(script);
+                fs::copy(
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join(&script),
+                    origin.join(&script),
+                )
+                .expect("a script of this repository");
+            }
+            fs::write(origin.join("src/lib.rs"), "").expect("an empty library");
+            let manifest = format!(
+                "[package]\nname = \"streamarr-library-watcher\"\nversion = \"{cargo_version}\"\n"
+            );
+            fs::write(origin.join("Cargo.toml"), manifest).expect("a manifest");
+            git(&origin, &["init", "--quiet", "--initial-branch=main"]);
+            git(&origin, &["add", "."]);
+            git(&origin, &["commit", "-m", "release"]);
+            git(&origin, &["tag", TAG]);
+            let released = git(&origin, &["rev-parse", "HEAD"]);
+            git(&origin, &["commit", "--allow-empty", "-m", "later"]);
+            let later = git(&origin, &["rev-parse", "HEAD"]);
+            Self {
+                folder,
+                released,
+                later,
+            }
+        }
+
+        fn workspace(&self) -> PathBuf {
+            self.folder.path().join("workspace")
+        }
+    }
+
+    /// What the validation job left behind. The images build only after the job succeeds.
+    #[derive(Debug)]
     struct Outcome {
+        released: String,
+        succeeded: bool,
         outputs: String,
         errors: String,
     }
 
-    /// Runs the validation of the release publisher in a repository with the tag v1.2.3. Git, Cargo,
-    /// jq and the scripts of this repository are real, and GitHub is a fake. The tests already run
-    /// with the pinned toolchain, so the fixture skips the installation of the toolchain.
+    /// Runs the steps of the validation job in a repository with the tag v1.2.3, which holds the
+    /// current scripts. Git, Cargo and jq are real, and GitHub is a fake. The tests already run with
+    /// the pinned toolchain, so the fixture skips the installation of the toolchain.
     struct Validation {
         trigger: Trigger,
         cargo_version: String,
@@ -722,85 +787,90 @@ mod release {
             self
         }
 
-        /// Returns the commit of the tag and what the validation left behind.
-        fn run(&self) -> (String, Outcome) {
-            let folder = TempDir::new().expect("a temporary folder");
-            let origin = folder.path().join("origin");
-            let workspace = folder.path().join("workspace");
-            self.write_sources(&origin);
-            git(&origin, &["init", "--quiet", "--initial-branch=main"]);
-            git(&origin, &["add", "."]);
-            git(&origin, &["commit", "-m", "release"]);
-            git(&origin, &["tag", TAG]);
-            let released = git(&origin, &["rev-parse", "HEAD"]);
-            git(&origin, &["commit", "--allow-empty", "-m", "later"]);
-            let (reference, sha) = match self.trigger {
-                Trigger::Published => (released.clone(), released.clone()),
-                Trigger::Retry => (
-                    format!("refs/tags/{TAG}"),
-                    git(&origin, &["rev-parse", "HEAD"]),
-                ),
-            };
-
+        fn run(&self) -> Outcome {
+            let repository = Repository::new(&self.cargo_version);
             let workflow = workflow("publish-release.yml");
-            let steps = &workflow["jobs"]["validate_release"]["steps"];
-            assert_eq!(
-                steps[0]["with"]["ref"],
-                "${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.sha }}"
-            );
-            git(folder.path(), &["clone", "--quiet", "origin", "workspace"]);
-            git(&workspace, &["checkout", "--quiet", &reference]);
-            let validation = steps
-                .as_array()
-                .expect("the steps of the job")
-                .iter()
-                .find(|step| step["id"] == "release")
-                .expect("the validation of the release");
-            assert_eq!(
-                validation["env"]["RELEASE_TAG"],
-                "${{ inputs.tag || github.event.release.tag_name }}"
-            );
-            let outputs = folder.path().join("outputs");
-            let path = std::env::var("PATH").expect("PATH");
-            let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-            let release = self.github_release.as_ref().map(Value::to_string);
-            let output = Command::new("bash")
-                .args(["-e", "-c", text(&validation["run"])])
-                .current_dir(&workspace)
-                .env("PATH", format!("{}:{path}", fakes.display()))
-                .env("GH_TOKEN", "fixture-token")
-                .env("RELEASE_TAG", TAG)
-                .env("RELEASE", release.unwrap_or_default())
-                .env("GITHUB_REPOSITORY", "streamarr/streamarr-library-watcher")
-                .env("GITHUB_SHA", sha)
-                .env("GITHUB_OUTPUT", &outputs)
-                .output()
-                .expect("a finished validation");
-            let outcome = Outcome {
-                outputs: fs::read_to_string(outputs).unwrap_or_default(),
-                errors: String::from_utf8_lossy(&output.stderr).into_owned(),
+            let job = &workflow["jobs"]["validate_release"];
+            let outputs = repository.folder.path().join("outputs");
+            let mut outcome = Outcome {
+                released: repository.released.clone(),
+                succeeded: true,
+                outputs: String::new(),
+                errors: String::new(),
             };
-            (released, outcome)
+            for step in job["steps"].as_array().expect("the steps of the job") {
+                require_unconditional(step);
+                if text(&step["uses"]).starts_with("actions/checkout@") {
+                    self.check_out(&step["with"], &repository);
+                    continue;
+                }
+                if step["run"] == "rustup toolchain install" {
+                    continue;
+                }
+                let variables = [&workflow["env"], &job["env"], &step["env"]]
+                    .into_iter()
+                    .filter_map(Value::as_object)
+                    .flatten()
+                    .map(|(name, value)| (name, self.resolve(value, &repository)));
+                let release = self.github_release.as_ref().map(Value::to_string);
+                let output = bash(text(&step["run"]), &repository.workspace())
+                    .env_remove("GH_TOKEN")
+                    .env_remove("GITHUB_TOKEN")
+                    .env("GITHUB_OUTPUT", &outputs)
+                    .env("RELEASE", release.unwrap_or_default())
+                    .envs(variables)
+                    .output()
+                    .expect("a finished script");
+                outcome.errors += &String::from_utf8_lossy(&output.stderr);
+                outcome.succeeded = output.status.success();
+                if !outcome.succeeded {
+                    break;
+                }
+            }
+            outcome.outputs = fs::read_to_string(outputs).unwrap_or_default();
+            outcome
         }
 
-        fn write_sources(&self, folder: &Path) {
-            let scripts = Path::new(".github/scripts");
-            fs::create_dir_all(folder.join(scripts)).expect("a folder for the scripts");
-            fs::create_dir(folder.join("src")).expect("a folder for the sources");
-            for script in ["validate-release.sh", "cargo-version.sh"] {
-                let script = scripts.join(script);
-                fs::copy(
-                    Path::new(env!("CARGO_MANIFEST_DIR")).join(&script),
-                    folder.join(&script),
+        fn resolve(&self, value: &Value, repository: &Repository) -> String {
+            let (sha, reference) = match self.trigger {
+                Trigger::Published => (&repository.released, repository.released.clone()),
+                Trigger::Retry => (&repository.later, format!("refs/tags/{TAG}")),
+            };
+            let resolved = text(value)
+                .replace(
+                    "${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.sha }}",
+                    &reference,
                 )
-                .expect("a script of this repository");
+                .replace("${{ inputs.tag || github.event.release.tag_name }}", TAG)
+                .replace("${{ github.sha }}", sha)
+                .replace("${{ github.token }}", TOKEN);
+            assert!(!resolved.contains("${{"), "no value for {resolved:?}");
+            resolved
+        }
+
+        /// Fetches every branch and tag for the depth 0 and otherwise only the requested commit, as
+        /// actions/checkout does.
+        fn check_out(&self, inputs: &Value, repository: &Repository) {
+            require_known(inputs, &["ref", "fetch-depth", "persist-credentials"]);
+            let reference = self.resolve(&inputs["ref"], repository);
+            let folder = repository.folder.path();
+            let workspace = repository.workspace();
+            git(folder, &["init", "--quiet", "workspace"]);
+            git(&workspace, &["remote", "add", "origin", "../origin"]);
+            match inputs["fetch-depth"].as_u64().unwrap_or(1) {
+                0 => {
+                    git(&workspace, &["fetch", "--quiet", "--tags", "origin"]);
+                    git(&workspace, &["checkout", "--quiet", &reference]);
+                }
+                depth => {
+                    let depth = format!("--depth={depth}");
+                    git(
+                        &workspace,
+                        &["fetch", "--quiet", &depth, "origin", &reference],
+                    );
+                    git(&workspace, &["checkout", "--quiet", "FETCH_HEAD"]);
+                }
             }
-            fs::write(folder.join("src/lib.rs"), "").expect("an empty library");
-            let manifest = format!(
-                "[package]\nname = \"streamarr-library-watcher\"\nversion = \"{}\"\n",
-                self.cargo_version
-            );
-            fs::write(folder.join("Cargo.toml"), manifest).expect("a manifest");
         }
     }
 
@@ -814,81 +884,81 @@ mod release {
         Some(release)
     }
 
-    #[test]
-    fn should_return_the_version_and_the_commit_of_the_tag_when_the_release_is_stable() {
-        for trigger in [Trigger::Published, Trigger::Retry] {
-            let (released, outcome) = Validation::of(trigger).run();
+    #[track_caller]
+    fn assert_rejected(outcome: &Outcome, reason: &str) {
+        assert!(
+            !outcome.succeeded && outcome.outputs.is_empty() && outcome.errors.contains(reason),
+            "the validation did not fail without outputs because of {reason:?}: {outcome:?}"
+        );
+    }
 
+    #[test]
+    fn should_succeed_with_the_version_and_the_commit_of_the_tag_when_the_release_is_stable() {
+        for trigger in TRIGGERS {
+            let outcome = Validation::of(trigger).run();
+
+            let outputs = format!("version=1.2.3\nrevision={}\n", outcome.released);
             assert_eq!(
-                outcome.outputs,
-                format!("version=1.2.3\nrevision={released}\n"),
-                "{}",
+                (outcome.succeeded, &outcome.outputs),
+                (true, &outputs),
+                "{trigger:?}: {}",
                 outcome.errors
             );
         }
     }
 
     #[test]
-    fn should_return_nothing_when_github_has_no_stable_release_for_the_tag() {
+    fn should_fail_without_outputs_when_github_has_no_stable_release_for_the_tag() {
         for release in [
             release_with("prerelease", json!(true)),
             release_with("prerelease", Value::Null),
             release_with("draft", json!(true)),
             release_with("draft", Value::Null),
             release_with("tag_name", json!("v1.2.4")),
+            Some(json!({"tag_name": TAG, "draft": false})),
             None,
         ] {
-            for trigger in [Trigger::Published, Trigger::Retry] {
-                let (_, outcome) = Validation::of(trigger)
+            for trigger in TRIGGERS {
+                let outcome = Validation::of(trigger)
                     .with_github_release(release.clone())
                     .run();
 
-                assert!(
-                    outcome.outputs.is_empty()
-                        && outcome.errors.contains("Publish the stable GitHub release"),
-                    "the validation accepted {release:?}: {:?} {}",
-                    outcome.outputs,
-                    outcome.errors
-                );
+                assert_rejected(&outcome, "Publish the stable GitHub release");
             }
         }
     }
 
     #[test]
-    fn should_return_nothing_when_the_cargo_version_differs_from_the_tag() {
-        let (_, outcome) = Validation::of(Trigger::Retry)
-            .with_cargo_version("1.2.4")
-            .run();
+    fn should_fail_without_outputs_when_the_cargo_version_differs_from_the_tag() {
+        for trigger in TRIGGERS {
+            let outcome = Validation::of(trigger).with_cargo_version("1.2.4").run();
 
-        assert!(
-            outcome.outputs.is_empty() && outcome.errors.contains("Cargo version must agree"),
-            "the validation accepted another version: {:?} {}",
-            outcome.outputs,
-            outcome.errors
-        );
+            assert_rejected(&outcome, "Release tag and Cargo version must agree");
+        }
     }
 
     #[test]
     fn should_build_and_publish_no_image_when_the_validation_fails() {
         let workflow = workflow("publish-release.yml");
-        let jobs = &workflow["jobs"];
-        let conditions = [
+        let jobs = [
             "validate_release",
             "build_release_images",
             "publish_release",
         ]
-        .map(|job| [&jobs[job]["needs"], &jobs[job]["if"]]);
+        .map(|job| &workflow["jobs"][job]);
+        let ignored: Vec<_> = jobs
+            .iter()
+            .filter(|job| !job["if"].is_null() || !job["continue-on-error"].is_null())
+            .collect();
 
         assert_eq!(
-            conditions,
+            jobs.map(|job| &job["needs"]),
             [
-                [&Value::Null, &Value::Null],
-                [&json!("validate_release"), &Value::Null],
-                [
-                    &json!(["validate_release", "build_release_images"]),
-                    &Value::Null
-                ],
+                &Value::Null,
+                &json!("validate_release"),
+                &json!(["validate_release", "build_release_images"])
             ]
         );
+        assert!(ignored.is_empty(), "a job ignores a failure: {ignored:?}");
     }
 }

@@ -18,7 +18,7 @@ fail() {
 build() {
   # Docker's containerd image store keeps the provenance attestation that a build adds by default,
   # and lists the attestation as the platform unknown/unknown.
-  local name='' platform=$NATIVE_PLATFORM attestation=',unknown/unknown' contexts=() argument revision
+  local name='' platform=$NATIVE_PLATFORM attestation=',unknown/unknown' contexts=() argument declared revision
   while (($#)); do
     case "$1" in
       --tag) name=$2; shift ;;
@@ -36,7 +36,11 @@ build() {
     shift
   done
   [[ ${#contexts[@]} == 1 && -f "${contexts[0]}/Dockerfile" ]] || fail 'requires one folder with a Dockerfile'
-  revision=${argument-$(sed -n 's/^ARG REVISION=//p' "${contexts[0]}/Dockerfile")}
+  # An argument reaches the label only when the same stage declares the argument before the label.
+  declared=$(awk '/^FROM / { found = "" } /^ARG REVISION=/ { found = $2 }
+    /org\.opencontainers\.image\.revision=/ { print found; exit }' "${contexts[0]}/Dockerfile")
+  revision=${argument-${declared#REVISION=}}
+  [[ -n "$declared" ]] || revision=''
   grep -qF "org.opencontainers.image.revision=\"\${REVISION}\"" "${contexts[0]}/Dockerfile" || revision=''
   printf '%s\n%s\n%s\n%s' "$name" "${BUILT_PLATFORM-$platform}$attestation" \
     "$(git -C "${contexts[0]}" rev-parse HEAD)" "${BUILT_REVISION-$revision}" > "$built"
@@ -53,14 +57,15 @@ inspect() {
   fi
   [[ "$1" == --format && $# == 3 ]] || fail "unknown inspection: $*"
   require_built "$3"
-  local platform label output=$2
+  local platform label output=$2 field='{{index .Config.Labels "org.opencontainers.image.revision"}}'
   platform=$(sed -n '2s/,.*//;2p' "$built")
   # The final dot keeps the line feeds at the end of the label, which a substitution removes.
   label=$(tail -n +4 "$built"; printf .)
   output=${output//'{{.Os}}'/${platform%/*}}
   output=${output//'{{.Architecture}}'/${platform#*/}}
-  output=${output//'{{index .Config.Labels "org.opencontainers.image.revision"}}'/${label%.}}
-  [[ "$output" != *'{{'* ]] || fail "unknown template: $2"
+  [[ "${output//"$field"/}" != *'{{'* ]] || fail "unknown template: $2"
+  # The quotes keep an ampersand of the label, which newer versions of Bash replace.
+  output=${output//"$field"/"${label%.}"}
   printf '%s\n' "$output"
 }
 

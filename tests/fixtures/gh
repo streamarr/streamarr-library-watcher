@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Stands in for the GitHub CLI in a job of a workflow. GitHub has the one release in RELEASE, as
-# JSON, or no release when RELEASE is empty.
+# Stands in for the GitHub CLI in a job of a workflow. GitHub accepts the token fixture-token. GitHub
+# has the one release in RELEASE, as JSON, or no release when RELEASE is empty.
 set -euo pipefail
 
 fail() {
@@ -8,7 +8,7 @@ fail() {
   exit 1
 }
 
-[[ -n "${GH_TOKEN-}" ]] || fail 'set the GH_TOKEN environment variable'
+[[ "${GH_TOKEN:-${GITHUB_TOKEN-}}" == fixture-token ]] || fail 'set GH_TOKEN to a token of GitHub'
 [[ "$1 $2" == "api repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" ]] || fail "unknown request: $*"
 if [[ -z "$RELEASE" ]]; then
   echo '{"message":"Not Found","status":"404"}'
