@@ -22,9 +22,9 @@ if [[ "${RELEASE_TAG}" != "v${cargo_version}" ]]; then
   echo "::error::Release tag and Cargo version must agree" >&2
   exit 1
 fi
-release_draft="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.draft')"
-if [[ "${release_draft}" != "false" ]]; then
-  echo "::error::Publish the GitHub release before publishing images" >&2
+if ! gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" |
+    jq -e --arg tag "${RELEASE_TAG}" '.tag_name == $tag and .draft == false and .prerelease == false' >/dev/null; then
+  echo "::error::Publish the stable GitHub release before publishing images" >&2
   exit 1
 fi
 echo "version=${cargo_version}" >> "${GITHUB_OUTPUT}"

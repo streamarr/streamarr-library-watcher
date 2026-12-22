@@ -5,10 +5,11 @@
 - `cargo test` runs every test. `cargo test <name>` runs the tests whose names contain `<name>`.
 - `cargo fmt` formats the code. Format before committing. CI runs `cargo fmt --check`.
 - `cargo clippy --all-targets -- -D warnings` lints the code. CI fails on any Clippy warning.
-- CI runs on Linux, where `notify` uses inotify. On macOS, `notify` uses FSEvents, so a local run does not prove Linux behavior. The following commands run the tests on Linux with the pinned toolchain. The container runs as your own user. Root can read a file without permission, so the test of an unreadable file would then pass without checking the permission error. The tests in `tests/nats.rs` start NATS through the Docker socket. With Docker Desktop, group 0 owns the socket inside the container, and the NATS container publishes its port on `host.docker.internal`.
+- CI runs on Linux, where `notify` uses inotify. On macOS, `notify` uses FSEvents, so a local run does not prove Linux behavior. The following commands run the tests on Linux with the pinned toolchain. The container runs as your own user. Root can read a file without permission, so the test of an unreadable file would then pass without checking the permission error. The tests in `tests/nats.rs` start NATS through the Docker socket. With Docker Desktop, group 0 owns the socket inside the container, and the NATS container publishes its port on `host.docker.internal`. The tests of the release validation need `jq`, which the Rust image lacks, so the command mounts the image of `jq`.
   ```sh
   toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
-  docker run --rm -u "$(id -u):$(id -g)" --group-add 0 -v /var/run/docker.sock:/var/run/docker.sock -e TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN="$toolchain" -v "$PWD":/src:ro -w /src "rust:$toolchain" cargo test
+  docker pull ghcr.io/jqlang/jq:1.8.1
+  docker run --rm -u "$(id -u):$(id -g)" --group-add 0 --mount type=image,source=ghcr.io/jqlang/jq:1.8.1,target=/usr/local/sbin -v /var/run/docker.sock:/var/run/docker.sock -e TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal -e HOME=/tmp -e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/tmp/target -e RUSTUP_TOOLCHAIN="$toolchain" -v "$PWD":/src:ro -w /src "rust:$toolchain" cargo test
   ```
 - `docker build -t streamarr-library-watcher:local .` builds the container image. `LIBRARY_WATCHER_IMAGE=streamarr-library-watcher:local cargo test --test nats -- --ignored` runs the image test against that image. CI builds the image for amd64 and arm64 and runs the image test before it publishes the image.
 - `ci.yml`, `publish-release.yml`, `preview.yml` and `preview-cleanup.yml` make five calls to the image and preview workflows in [`streamarr/streamarr-workflows`](https://github.com/streamarr/streamarr-workflows). Keep the five calls at one full commit, followed by `# main`, so that Renovate proposes the next commit.
@@ -80,7 +81,7 @@ These rules apply to pull requests, issues, commit messages and documents.
 
 ## Testing
 - Test behavior through the public API. Tests in `tests/` start a `LibraryWatcher`, change real files and folders, and read the reported changes. A unit test inside a module is acceptable only where the public API cannot reach the behavior, such as a buffer overflow, or for pure parsing such as settings.
-- `tests/workflows.rs` reads the workflows and runs the steps of the preview build with real Git and the fake Docker CLI in `tests/fixtures/docker`.
+- `tests/workflows.rs` reads the workflows and runs the steps of the preview build and the release validation. Git, Cargo and `jq` are real. The Docker CLI and the GitHub CLI are the fakes in `tests/fixtures`.
 - Name each test `should_<expected behavior>_when_<condition>`. Group tests in modules named after the area they cover.
 - Each test has one reason to fail. A test must fail when the behavior it names breaks.
 - Observe outcomes, such as reported changes and returned values, not calls. Use fakes, never mocking crates.

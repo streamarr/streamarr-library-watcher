@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Stands in for the GitHub CLI in a job of a workflow. GitHub has the one release in RELEASE, as
+# JSON, or no release when RELEASE is empty.
+set -euo pipefail
+
+fail() {
+  echo "gh: $*" >&2
+  exit 1
+}
+
+[[ -n "${GH_TOKEN-}" ]] || fail 'set the GH_TOKEN environment variable'
+[[ "$1 $2" == "api repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" ]] || fail "unknown request: $*"
+if [[ -z "$RELEASE" ]]; then
+  echo '{"message":"Not Found","status":"404"}'
+  fail 'Not Found (HTTP 404)'
+fi
+case "$#-${3-}" in
+  2-) printf '%s\n' "$RELEASE" ;;
+  4---jq) jq -r "$4" <<< "$RELEASE" ;;
+  *) fail "unknown option: $*" ;;
+esac

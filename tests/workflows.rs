@@ -676,3 +676,219 @@ mod cleanup {
         );
     }
 }
+
+mod release {
+    use super::*;
+
+    const TAG: &str = "v1.2.3";
+
+    enum Trigger {
+        /// GitHub published the release.
+        Published,
+        /// A person retries the tag after main moved on.
+        Retry,
+    }
+
+    struct Outcome {
+        outputs: String,
+        errors: String,
+    }
+
+    /// Runs the validation of the release publisher in a repository with the tag v1.2.3. Git, Cargo,
+    /// jq and the scripts of this repository are real, and GitHub is a fake. The tests already run
+    /// with the pinned toolchain, so the fixture skips the installation of the toolchain.
+    struct Validation {
+        trigger: Trigger,
+        cargo_version: String,
+        github_release: Option<Value>,
+    }
+
+    impl Validation {
+        fn of(trigger: Trigger) -> Self {
+            Self {
+                trigger,
+                cargo_version: "1.2.3".to_owned(),
+                github_release: Some(stable_release()),
+            }
+        }
+
+        fn with_cargo_version(mut self, version: &str) -> Self {
+            self.cargo_version = version.to_owned();
+            self
+        }
+
+        fn with_github_release(mut self, release: Option<Value>) -> Self {
+            self.github_release = release;
+            self
+        }
+
+        /// Returns the commit of the tag and what the validation left behind.
+        fn run(&self) -> (String, Outcome) {
+            let folder = TempDir::new().expect("a temporary folder");
+            let origin = folder.path().join("origin");
+            let workspace = folder.path().join("workspace");
+            self.write_sources(&origin);
+            git(&origin, &["init", "--quiet", "--initial-branch=main"]);
+            git(&origin, &["add", "."]);
+            git(&origin, &["commit", "-m", "release"]);
+            git(&origin, &["tag", TAG]);
+            let released = git(&origin, &["rev-parse", "HEAD"]);
+            git(&origin, &["commit", "--allow-empty", "-m", "later"]);
+            let (reference, sha) = match self.trigger {
+                Trigger::Published => (released.clone(), released.clone()),
+                Trigger::Retry => (
+                    format!("refs/tags/{TAG}"),
+                    git(&origin, &["rev-parse", "HEAD"]),
+                ),
+            };
+
+            let workflow = workflow("publish-release.yml");
+            let steps = &workflow["jobs"]["validate_release"]["steps"];
+            assert_eq!(
+                steps[0]["with"]["ref"],
+                "${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.sha }}"
+            );
+            git(folder.path(), &["clone", "--quiet", "origin", "workspace"]);
+            git(&workspace, &["checkout", "--quiet", &reference]);
+            let validation = steps
+                .as_array()
+                .expect("the steps of the job")
+                .iter()
+                .find(|step| step["id"] == "release")
+                .expect("the validation of the release");
+            assert_eq!(
+                validation["env"]["RELEASE_TAG"],
+                "${{ inputs.tag || github.event.release.tag_name }}"
+            );
+            let outputs = folder.path().join("outputs");
+            let path = std::env::var("PATH").expect("PATH");
+            let fakes = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+            let release = self.github_release.as_ref().map(Value::to_string);
+            let output = Command::new("bash")
+                .args(["-e", "-c", text(&validation["run"])])
+                .current_dir(&workspace)
+                .env("PATH", format!("{}:{path}", fakes.display()))
+                .env("GH_TOKEN", "fixture-token")
+                .env("RELEASE_TAG", TAG)
+                .env("RELEASE", release.unwrap_or_default())
+                .env("GITHUB_REPOSITORY", "streamarr/streamarr-library-watcher")
+                .env("GITHUB_SHA", sha)
+                .env("GITHUB_OUTPUT", &outputs)
+                .output()
+                .expect("a finished validation");
+            let outcome = Outcome {
+                outputs: fs::read_to_string(outputs).unwrap_or_default(),
+                errors: String::from_utf8_lossy(&output.stderr).into_owned(),
+            };
+            (released, outcome)
+        }
+
+        fn write_sources(&self, folder: &Path) {
+            let scripts = Path::new(".github/scripts");
+            fs::create_dir_all(folder.join(scripts)).expect("a folder for the scripts");
+            fs::create_dir(folder.join("src")).expect("a folder for the sources");
+            for script in ["validate-release.sh", "cargo-version.sh"] {
+                let script = scripts.join(script);
+                fs::copy(
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join(&script),
+                    folder.join(&script),
+                )
+                .expect("a script of this repository");
+            }
+            fs::write(folder.join("src/lib.rs"), "").expect("an empty library");
+            let manifest = format!(
+                "[package]\nname = \"streamarr-library-watcher\"\nversion = \"{}\"\n",
+                self.cargo_version
+            );
+            fs::write(folder.join("Cargo.toml"), manifest).expect("a manifest");
+        }
+    }
+
+    fn stable_release() -> Value {
+        json!({"tag_name": TAG, "draft": false, "prerelease": false})
+    }
+
+    fn release_with(field: &str, value: Value) -> Option<Value> {
+        let mut release = stable_release();
+        release[field] = value;
+        Some(release)
+    }
+
+    #[test]
+    fn should_return_the_version_and_the_commit_of_the_tag_when_the_release_is_stable() {
+        for trigger in [Trigger::Published, Trigger::Retry] {
+            let (released, outcome) = Validation::of(trigger).run();
+
+            assert_eq!(
+                outcome.outputs,
+                format!("version=1.2.3\nrevision={released}\n"),
+                "{}",
+                outcome.errors
+            );
+        }
+    }
+
+    #[test]
+    fn should_return_nothing_when_github_has_no_stable_release_for_the_tag() {
+        for release in [
+            release_with("prerelease", json!(true)),
+            release_with("prerelease", Value::Null),
+            release_with("draft", json!(true)),
+            release_with("draft", Value::Null),
+            release_with("tag_name", json!("v1.2.4")),
+            None,
+        ] {
+            for trigger in [Trigger::Published, Trigger::Retry] {
+                let (_, outcome) = Validation::of(trigger)
+                    .with_github_release(release.clone())
+                    .run();
+
+                assert!(
+                    outcome.outputs.is_empty()
+                        && outcome.errors.contains("Publish the stable GitHub release"),
+                    "the validation accepted {release:?}: {:?} {}",
+                    outcome.outputs,
+                    outcome.errors
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn should_return_nothing_when_the_cargo_version_differs_from_the_tag() {
+        let (_, outcome) = Validation::of(Trigger::Retry)
+            .with_cargo_version("1.2.4")
+            .run();
+
+        assert!(
+            outcome.outputs.is_empty() && outcome.errors.contains("Cargo version must agree"),
+            "the validation accepted another version: {:?} {}",
+            outcome.outputs,
+            outcome.errors
+        );
+    }
+
+    #[test]
+    fn should_build_and_publish_no_image_when_the_validation_fails() {
+        let workflow = workflow("publish-release.yml");
+        let jobs = &workflow["jobs"];
+        let conditions = [
+            "validate_release",
+            "build_release_images",
+            "publish_release",
+        ]
+        .map(|job| [&jobs[job]["needs"], &jobs[job]["if"]]);
+
+        assert_eq!(
+            conditions,
+            [
+                [&Value::Null, &Value::Null],
+                [&json!("validate_release"), &Value::Null],
+                [
+                    &json!(["validate_release", "build_release_images"]),
+                    &Value::Null
+                ],
+            ]
+        );
+    }
+}
