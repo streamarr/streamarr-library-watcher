@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -42,6 +42,10 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
+fn is_full_commit(revision: &str) -> bool {
+    revision.len() == 40 && revision.bytes().all(|b| b"0123456789abcdef".contains(&b))
+}
+
 fn docker_hub_secrets() -> Value {
     json!({
         "dockerhub-username": "${{ secrets.DOCKERHUB_USERNAME }}",
@@ -62,7 +66,7 @@ mod shared_revision {
                 .strip_prefix(&format!("{SHARED_WORKFLOWS}/{shared}@"))
                 .unwrap_or_else(|| panic!("{job} in {file} calls {call:?}, not {shared}"));
             assert!(
-                revision.len() == 40 && revision.bytes().all(|b| b"0123456789abcdef".contains(&b)),
+                is_full_commit(revision),
                 "{job} in {file} calls {revision:?}, which is not a full commit"
             );
             revisions.insert(revision.to_owned());
@@ -92,29 +96,33 @@ mod authorization {
     use super::*;
 
     #[test]
-    fn should_ask_the_shared_workflow_for_the_commit_when_a_trusted_commenter_posts_the_command() {
+    fn should_start_only_for_the_exact_command_of_a_trusted_commenter_when_a_comment_arrives() {
         let workflow = workflow("preview.yml");
-        let mut authorization = workflow["jobs"]["authorize_preview"].clone();
-        let condition = text(&authorization["if"])
+        let condition: Vec<_> = text(&workflow["jobs"]["authorize_preview"]["if"])
             .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        authorization["if"] = condition.into();
+            .collect();
+
+        assert_eq!(
+            (&workflow["on"], condition.join(" ").as_str()),
+            (
+                &json!({"issue_comment": {"types": ["created"]}}),
+                "github.event.issue.pull_request \
+                 && github.event.comment.body == '/deploy-preview' \
+                 && contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), \
+                 github.event.comment.author_association)"
+            )
+        );
+    }
+
+    #[test]
+    fn should_give_the_shared_authorization_only_read_access_when_a_preview_is_requested() {
+        let mut authorization = workflow("preview.yml")["jobs"]["authorize_preview"].clone();
+        authorization["if"].take();
         authorization["uses"].take();
 
         assert_eq!(
-            (&workflow["on"], authorization),
-            (
-                &json!({"issue_comment": {"types": ["created"]}}),
-                json!({
-                    "if": "github.event.issue.pull_request \
-                        && github.event.comment.body == '/deploy-preview' \
-                        && contains(fromJSON('[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]'), \
-                        github.event.comment.author_association)",
-                    "permissions": {"pull-requests": "read"},
-                    "uses": null,
-                })
-            )
+            authorization,
+            json!({"if": null, "permissions": {"pull-requests": "read"}, "uses": null})
         );
     }
 }
@@ -123,16 +131,14 @@ mod build {
     use super::*;
 
     const REPOSITORY: &str = "streamarr/streamarr-library-watcher";
-    const RUN_ID: &str = "123";
-    const RUN_ATTEMPT: &str = "2";
     const OTHER_REVISION: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     fn build_job() -> Value {
         workflow("preview.yml")["jobs"]["build_preview"].clone()
     }
 
-    fn git(folder: &Path, arguments: &[&str]) -> String {
-        let output = Command::new("git")
+    fn run_git(folder: &Path, arguments: &[&str]) -> Output {
+        Command::new("git")
             .current_dir(folder)
             .args(arguments)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -142,7 +148,11 @@ mod build {
             .env("GIT_COMMITTER_NAME", "Contributor")
             .env("GIT_COMMITTER_EMAIL", "contributor@example.com")
             .output()
-            .expect("a finished git command");
+            .expect("a finished git command")
+    }
+
+    fn git(folder: &Path, arguments: &[&str]) -> String {
+        let output = run_git(folder, arguments);
         assert!(
             output.status.success(),
             "git {arguments:?} failed: {}",
@@ -152,6 +162,16 @@ mod build {
             .expect("git output in UTF-8")
             .trim()
             .to_owned()
+    }
+
+    /// Refuses an input whose effect the fixture does not model.
+    fn require_known(inputs: &Value, known: &[&str]) {
+        let inputs = inputs.as_object().expect("the inputs of an action");
+        let unknown: Vec<_> = inputs
+            .keys()
+            .filter(|name| !known.contains(&name.as_str()))
+            .collect();
+        assert!(unknown.is_empty(), "the fixture cannot model {unknown:?}");
     }
 
     /// The image inside an uploaded archive. `source` is the commit that the build copied.
@@ -181,7 +201,9 @@ mod build {
         newer: String,
         authorization: Option<String>,
         checkout: Option<String>,
-        built: BTreeMap<&'static str, String>,
+        run: String,
+        attempt: String,
+        docker: BTreeMap<&'static str, String>,
     }
 
     impl PreviewBuild {
@@ -196,6 +218,12 @@ mod build {
                 git(&origin, &["rev-parse", "HEAD"])
             };
             git(&origin, &["init", "--quiet", "--initial-branch=main"]);
+            fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("Dockerfile"),
+                origin.join("Dockerfile"),
+            )
+            .expect("the Dockerfile in the repository");
+            git(&origin, &["add", "Dockerfile"]);
             commit("main");
             git(&origin, &["checkout", "--quiet", "-b", "pull-request"]);
             let authorized = commit("authorized");
@@ -207,7 +235,9 @@ mod build {
                 newer,
                 authorization: None,
                 checkout: None,
-                built: BTreeMap::new(),
+                run: "123".to_owned(),
+                attempt: "2".to_owned(),
+                docker: BTreeMap::new(),
             }
         }
 
@@ -221,13 +251,28 @@ mod build {
             self
         }
 
+        fn with_run(mut self, run: &str) -> Self {
+            self.run = run.to_owned();
+            self
+        }
+
+        fn with_attempt(mut self, attempt: &str) -> Self {
+            self.attempt = attempt.to_owned();
+            self
+        }
+
         fn with_built_platform(mut self, platform: &str) -> Self {
-            self.built.insert("BUILT_PLATFORM", platform.to_owned());
+            self.docker.insert("BUILT_PLATFORM", platform.to_owned());
             self
         }
 
         fn with_built_revision(mut self, revision: &str) -> Self {
-            self.built.insert("BUILT_REVISION", revision.to_owned());
+            self.docker.insert("BUILT_REVISION", revision.to_owned());
+            self
+        }
+
+        fn with_lost_archive(mut self) -> Self {
+            self.docker.insert("LOST_ARCHIVE", "true".to_owned());
             self
         }
 
@@ -244,8 +289,8 @@ mod build {
             let resolved = text(value)
                 .replace(AUTHORIZED_REVISION, authorization)
                 .replace("${{ github.repository }}", REPOSITORY)
-                .replace("${{ github.run_id }}", RUN_ID)
-                .replace("${{ github.run_attempt }}", RUN_ATTEMPT)
+                .replace("${{ github.run_id }}", &self.run)
+                .replace("${{ github.run_attempt }}", &self.attempt)
                 .replace("${{ runner.temp }}", &self.temp().to_string_lossy());
             assert!(!resolved.contains("${{"), "no value for {resolved:?}");
             resolved
@@ -254,6 +299,13 @@ mod build {
         fn run(&self) -> Outcome {
             let workflow = workflow("preview.yml");
             let job = &workflow["jobs"]["build_preview"];
+            let platform = match text(&job["runs-on"]) {
+                runner if !runner.starts_with("ubuntu-") => {
+                    panic!("the fixture cannot model the runner {runner}")
+                }
+                runner if runner.ends_with("-arm") => "linux/arm64",
+                _ => "linux/amd64",
+            };
             let mut outcome = Outcome::default();
             for step in job["steps"].as_array().expect("the steps of the job") {
                 assert!(
@@ -266,7 +318,7 @@ mod build {
                     "actions/upload-artifact" => self.upload(&step["with"], &mut outcome),
                     _ => {
                         let variables = [&workflow["env"], &job["env"], &step["env"]];
-                        self.run_script(step, variables, &mut outcome)
+                        self.run_script(step, variables, platform, &mut outcome)
                     }
                 };
                 outcome.checked_out = self.workspace().join(".git").exists();
@@ -281,30 +333,37 @@ mod build {
 
         /// Checks out the default branch when the step names no commit, as actions/checkout does.
         fn check_out(&self, inputs: &Value) -> bool {
+            require_known(inputs, &["ref", "persist-credentials"]);
             let requested = self.resolve(&inputs["ref"]);
             let revision = self.checkout.as_ref().unwrap_or(&requested);
             git(
                 self.folder.path(),
                 &["clone", "--quiet", "origin", "workspace"],
             );
-            if !revision.is_empty() {
-                git(&self.workspace(), &["checkout", "--quiet", revision]);
-            }
-            true
+            revision.is_empty()
+                || run_git(&self.workspace(), &["checkout", "--quiet", revision])
+                    .status
+                    .success()
         }
 
         fn upload(&self, inputs: &Value, outcome: &mut Outcome) -> bool {
+            let settings = ["if-no-files-found", "compression-level", "retention-days"];
+            require_known(inputs, &[&["name", "path"][..], &settings].concat());
             let path = PathBuf::from(self.resolve(&inputs["path"]));
             let Ok(archive) = fs::read_to_string(&path) else {
-                return false;
+                return inputs["if-no-files-found"] != "error";
             };
-            let mut lines = archive.lines().map(str::to_owned);
-            let mut line = || lines.next().unwrap_or_default();
+            let [name, platforms, source, revision] = archive
+                .splitn(4, '\n')
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("an archive of the fake Docker CLI");
             let image = Image {
-                name: line(),
-                platforms: line(),
-                revision: line(),
-                source: line(),
+                name,
+                platforms,
+                revision,
+                source,
             };
             let file = path.file_name().expect("a file name").to_string_lossy();
             outcome
@@ -313,7 +372,13 @@ mod build {
             true
         }
 
-        fn run_script(&self, step: &Value, variables: [&Value; 3], outcome: &mut Outcome) -> bool {
+        fn run_script(
+            &self,
+            step: &Value,
+            variables: [&Value; 3],
+            platform: &str,
+            outcome: &mut Outcome,
+        ) -> bool {
             let script = text(&step["run"]);
             assert!(
                 !script.is_empty() && !script.contains("${{"),
@@ -337,12 +402,13 @@ mod build {
                 .current_dir(folder)
                 .env("PATH", format!("{}:{path}", fakes.display()))
                 .env("GITHUB_REPOSITORY", REPOSITORY)
-                .env("GITHUB_RUN_ID", RUN_ID)
-                .env("GITHUB_RUN_ATTEMPT", RUN_ATTEMPT)
+                .env("GITHUB_RUN_ID", &self.run)
+                .env("GITHUB_RUN_ATTEMPT", &self.attempt)
                 .env("GITHUB_SHA", OTHER_REVISION)
                 .env("RUNNER_TEMP", self.temp())
                 .envs(variables)
-                .envs(&self.built)
+                .env("NATIVE_PLATFORM", platform)
+                .envs(&self.docker)
                 .output()
                 .expect("a finished script");
             outcome.errors += &String::from_utf8_lossy(&output.stderr);
@@ -372,8 +438,40 @@ mod build {
     }
 
     #[test]
+    fn should_name_the_image_after_the_run_and_the_attempt_when_a_preview_runs_again() {
+        for (run, attempt) in [("123", "3"), ("456", "1")] {
+            let outcome = PreviewBuild::new()
+                .with_run(run)
+                .with_attempt(attempt)
+                .run();
+
+            let names: Vec<_> = outcome
+                .artifacts
+                .values()
+                .map(|image| &image.name)
+                .collect();
+            assert_eq!(
+                names,
+                [&format!(
+                    "index.docker.io/{REPOSITORY}:build-{run}-{attempt}-x86_64"
+                )]
+            );
+        }
+    }
+
+    #[test]
     fn should_check_out_nothing_when_the_authorization_names_no_full_commit() {
-        for revision in ["", "main", "pull-request", "refs/pull/42/head", "abc1234"] {
+        let not_hexadecimal = "z".repeat(40);
+        let uppercase = "A".repeat(40);
+        for revision in [
+            "",
+            "main",
+            "pull-request",
+            "refs/pull/42/head",
+            "abc1234",
+            &not_hexadecimal,
+            &uppercase,
+        ] {
             let outcome = PreviewBuild::new()
                 .with_authorization_output(revision)
                 .run();
@@ -411,57 +509,84 @@ mod build {
             assert!(
                 outcome.built && !outcome.succeeded && outcome.artifacts.is_empty(),
                 "the build accepted {:?}: {outcome:?}",
-                build.built
+                build.docker
             );
         }
     }
 
     #[test]
-    fn should_hold_no_credential_and_only_read_access_when_pull_request_code_runs() {
+    fn should_fail_when_the_archive_is_missing() {
+        let outcome = PreviewBuild::new().with_lost_archive().run();
+
+        assert!(
+            outcome.built && !outcome.succeeded,
+            "the build passed without an archive: {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn should_have_only_read_access_when_pull_request_code_runs() {
         let workflow = workflow("preview.yml");
-        let job = &workflow["jobs"]["build_preview"];
-        let checkouts: Vec<_> = job["steps"]
-            .as_array()
-            .expect("the steps of the job")
-            .iter()
-            .filter(|step| text(&step["uses"]).starts_with("actions/checkout@"))
-            .map(|step| &step["with"]["persist-credentials"])
-            .collect();
 
         assert_eq!(
-            (&workflow["permissions"], &job["permissions"], checkouts),
-            (
-                &json!({}),
-                &json!({"contents": "read"}),
-                vec![&json!(false)]
-            )
+            [
+                &workflow["permissions"],
+                &workflow["jobs"]["build_preview"]["permissions"]
+            ],
+            [&json!({}), &json!({"contents": "read"})]
         );
-        let readable = json!([workflow["env"], job]).to_string();
-        for credential in ["secrets", "github.token", "environment"] {
-            assert!(
-                !readable.contains(credential),
-                "pull request code can read {credential}"
-            );
-        }
     }
 
     #[test]
-    fn should_run_only_pinned_github_actions_without_a_cache_when_pull_request_code_runs() {
+    fn should_hold_no_credential_when_pull_request_code_runs() {
+        let workflow = workflow("preview.yml");
+        let job = &workflow["jobs"]["build_preview"];
+        let readable = json!([workflow["env"], job]).to_string();
+        let mut credentials: Vec<_> = ["secrets", "github.token", "environment"]
+            .into_iter()
+            .filter(|credential| readable.contains(credential))
+            .collect();
+        // actions/checkout leaves the token of the job in the workspace unless the step forbids it.
+        let steps = job["steps"].as_array().expect("the steps of the job");
+        if steps.iter().any(|step| {
+            text(&step["uses"]).starts_with("actions/checkout@")
+                && step["with"]["persist-credentials"] != false
+        }) {
+            credentials.push("the token of the checkout");
+        }
+
+        assert!(
+            credentials.is_empty(),
+            "pull request code can read {credentials:?}"
+        );
+    }
+
+    #[test]
+    fn should_run_only_the_checkout_and_the_upload_at_full_commits_when_pull_request_code_runs() {
         let job = build_job();
         let actions: Vec<_> = job["steps"]
             .as_array()
             .expect("the steps of the job")
             .iter()
             .filter_map(|step| step["uses"].as_str())
-            .map(|action| action.split_once('@').expect("a pinned action"))
-            .map(|(action, revision)| (action, revision.len()))
+            .map(|action| action.split_once('@').unwrap_or((action, "")))
+            .map(|(action, revision)| (action, is_full_commit(revision)))
             .collect();
 
         assert_eq!(
             actions,
-            [("actions/checkout", 40), ("actions/upload-artifact", 40)]
+            [
+                ("actions/checkout", true),
+                ("actions/upload-artifact", true)
+            ]
         );
-        assert!(!job.to_string().contains("cache"), "the build uses a cache");
+    }
+
+    #[test]
+    fn should_use_no_cache_when_pull_request_code_runs() {
+        let job = build_job().to_string();
+
+        assert!(!job.contains("cache"), "the build uses a cache: {job}");
     }
 
     #[test]
