@@ -46,6 +46,33 @@ fn is_full_commit(revision: &str) -> bool {
     revision.len() == 40 && revision.bytes().all(|b| b"0123456789abcdef".contains(&b))
 }
 
+fn run_git(folder: &Path, arguments: &[&str]) -> Output {
+    Command::new("git")
+        .current_dir(folder)
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Contributor")
+        .env("GIT_AUTHOR_EMAIL", "contributor@example.com")
+        .env("GIT_COMMITTER_NAME", "Contributor")
+        .env("GIT_COMMITTER_EMAIL", "contributor@example.com")
+        .output()
+        .expect("a finished git command")
+}
+
+fn git(folder: &Path, arguments: &[&str]) -> String {
+    let output = run_git(folder, arguments);
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("git output in UTF-8")
+        .trim()
+        .to_owned()
+}
+
 fn docker_hub_secrets() -> Value {
     json!({
         "dockerhub-username": "${{ secrets.DOCKERHUB_USERNAME }}",
@@ -135,33 +162,6 @@ mod build {
 
     fn build_job() -> Value {
         workflow("preview.yml")["jobs"]["build_preview"].clone()
-    }
-
-    fn run_git(folder: &Path, arguments: &[&str]) -> Output {
-        Command::new("git")
-            .current_dir(folder)
-            .args(arguments)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Contributor")
-            .env("GIT_AUTHOR_EMAIL", "contributor@example.com")
-            .env("GIT_COMMITTER_NAME", "Contributor")
-            .env("GIT_COMMITTER_EMAIL", "contributor@example.com")
-            .output()
-            .expect("a finished git command")
-    }
-
-    fn git(folder: &Path, arguments: &[&str]) -> String {
-        let output = run_git(folder, arguments);
-        assert!(
-            output.status.success(),
-            "git {arguments:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout)
-            .expect("git output in UTF-8")
-            .trim()
-            .to_owned()
     }
 
     /// Refuses an input whose effect the fixture does not model.
