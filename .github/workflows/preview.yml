@@ -58,9 +58,10 @@ jobs:
 
       - name: Archive the preview image
         run: |
-          format='{{.Os}}/{{.Architecture}}:{{index .Config.Labels "org.opencontainers.image.revision"}}'
+          # The shell removes line feeds at the end of the output. The final | keeps those of the label.
+          format='{{.Os}}/{{.Architecture}}:{{index .Config.Labels "org.opencontainers.image.revision"}}|'
           image=$(docker image inspect --format "$format" "$BUILD_IMAGE")
-          if [[ "$image" != "linux/amd64:$PREVIEW_REVISION" ]]; then
+          if [[ "$image" != "linux/amd64:$PREVIEW_REVISION|" ]]; then
             echo '::error::The build made no linux/amd64 image of the authorized commit' >&2
             exit 1
           fi

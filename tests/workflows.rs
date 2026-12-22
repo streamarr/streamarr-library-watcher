@@ -515,6 +515,21 @@ mod build {
     }
 
     #[test]
+    fn should_upload_nothing_when_text_follows_the_commit_in_the_revision_label() {
+        for text in ["\n", "\nother", " "] {
+            let build = PreviewBuild::new();
+            let label = format!("{}{text}", build.authorized);
+
+            let outcome = build.with_built_revision(&label).run();
+
+            assert!(
+                outcome.built && !outcome.succeeded && outcome.artifacts.is_empty(),
+                "the build accepted the label {label:?}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
     fn should_fail_when_the_archive_is_missing() {
         let outcome = PreviewBuild::new().with_lost_archive().run();
 
