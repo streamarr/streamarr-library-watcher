@@ -69,7 +69,7 @@
 
 ## Domain Language
 - The shared glossary is [`CONTEXT.md`](https://github.com/streamarr/streamarr-adr/blob/main/CONTEXT.md) in the canonical [`streamarr/streamarr-adr`](https://github.com/streamarr/streamarr-adr) repository. The glossary is one vocabulary for every Streamarr repository, so this repository keeps no `CONTEXT.md` of its own.
-- Read the glossary before naming a concept. Use its terms in code, tests, issues and pull requests. Each term's `_Avoid_` list names the words not to use, such as "file watcher" for the library watcher.
+- Read the glossary before naming a concept. Use a glossary term when you mean that concept. The term's `_Avoid_` list names words that are wrong **for that concept** only, such as "file watcher" for the library watcher. Ordinary words such as `job`, `status` or `task` are fine in their usual software meaning. Most types need no glossary term. Prefer a plain, common name, and if the glossary forces an odd one, propose changing the glossary.
 - A new or sharpened term is a pull request to `streamarr-adr`, together with an ADR when the term settles a decision.
 
 ## Writing
