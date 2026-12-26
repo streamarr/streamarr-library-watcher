@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.1](https://github.com/streamarr/streamarr-library-watcher/compare/v0.1.0...v0.1.1) (2026-12-26)
+
+
+### Changes
+
+* open release pull requests that Release Please can release ([#11](https://github.com/streamarr/streamarr-library-watcher/issues/11)) ([d6b358c](https://github.com/streamarr/streamarr-library-watcher/commit/d6b358c2949084248ceb8de4f4892ae31f79a550))
+* publish a preview image when a pull request gets /deploy-preview ([#13](https://github.com/streamarr/streamarr-library-watcher/issues/13)) ([090f342](https://github.com/streamarr/streamarr-library-watcher/commit/090f342f687cefc34d652cdbf79079e391bbbaee))
+* publish and delete previews through the shared workflows ([#15](https://github.com/streamarr/streamarr-library-watcher/issues/15)) ([ae09415](https://github.com/streamarr/streamarr-library-watcher/commit/ae094155f084f9d62c75a5ea5ce3e2854e39c496))
+* show the new Streamarr logo in the README ([#16](https://github.com/streamarr/streamarr-library-watcher/issues/16)) ([ae311a2](https://github.com/streamarr/streamarr-library-watcher/commit/ae311a246c2e3826a02faac20bd2d6ec30c2479c))
+
+
+### Refactoring
+
+* align the library watcher README with other Streamarr repositories ([#14](https://github.com/streamarr/streamarr-library-watcher/issues/14)) ([6258c2e](https://github.com/streamarr/streamarr-library-watcher/commit/6258c2e3a12d0f805f27276c6090dbe442b5415b))
+* limit each glossary _Avoid_ list to its own concept ([#17](https://github.com/streamarr/streamarr-library-watcher/issues/17)) ([dbdff15](https://github.com/streamarr/streamarr-library-watcher/commit/dbdff153ff2b8b334cc5400d2bf000e8a9f11f18))
+
 ## 0.1.0 (2026-12-18)
 
 
