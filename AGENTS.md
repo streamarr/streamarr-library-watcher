@@ -68,14 +68,14 @@
 - **Runtime**: `tokio` is the async runtime, because `async-nats` requires `tokio`.
 
 ## Domain Language
-- The shared glossary is [`CONTEXT.md`](https://github.com/streamarr/streamarr-adr/blob/main/CONTEXT.md) in the canonical [`streamarr/streamarr-adr`](https://github.com/streamarr/streamarr-adr) repository. The glossary is one vocabulary for every Streamarr repository, so this repository keeps no `CONTEXT.md` of its own.
+- The shared glossary is [`GLOSSARY.md`](https://github.com/streamarr/streamarr-adr/blob/main/GLOSSARY.md) in the canonical [`streamarr/streamarr-adr`](https://github.com/streamarr/streamarr-adr) repository. The glossary is one vocabulary for every Streamarr repository, so this repository keeps no `GLOSSARY.md` of its own.
 - Read the glossary before naming a concept. Use a glossary term when you mean that concept. The term's `_Avoid_` list names words that are wrong **for that concept** only, such as "file watcher" for the library watcher. Ordinary words such as `job`, `status` or `task` are fine in their usual software meaning. Most types need no glossary term. Prefer a plain, common name, and if the glossary forces an odd one, propose changing the glossary.
 - A new or sharpened term is a pull request to `streamarr-adr`, together with an ADR when the term settles a decision.
 
 ## Writing
 These rules apply to pull requests, issues, commit messages and documents.
 - Active voice, short sentences, one point per sentence. Repeat the noun instead of "it" or "this".
-- Use `CONTEXT.md` terms.
+- Use `GLOSSARY.md` terms.
 - Use verbs that show what happens, such as "reports the path as deleted", not label verbs such as "handles" or "manages".
 - Never name competitor products, private machines, or personal paths.
 
